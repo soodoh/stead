@@ -1034,3 +1034,77 @@ fn stopping_or_switching_profile_cancels_prompt_and_wakes_waiting_sibling() {
     wait_for_assistant_reply(&f2, "claude reply");
     let _ = &steady;
 }
+
+#[test]
+fn withdrawing_sole_message_cancels_prompt_and_wakes_sibling() {
+    let home = Home::new();
+    let pi = FakePi::install(&home, &pi_scenario(&["t2 reply"]));
+    let repo = init_git_repo(&home.root().join("repo"));
+    fs::create_dir_all(repo.join(".pi")).unwrap();
+    fs::write(repo.join(".pi/settings.json"), "{}").unwrap();
+
+    let steady = home.start(options(&home));
+    let (client, _) = home.connect();
+    let index = IndexWatcher::of(&home);
+    let _project = add_project(&client, &repo);
+
+    // Thread 1 sends one message and opens the project-trust prompt.
+    let t1 = create_pi_thread(&client, &repo, "pi", Some(WorkspaceStrategy::Checkout));
+    let f1 = follow(&home, &t1);
+    let ResponseBody::ThreadSent { item_id, .. } =
+        result(&client, RequestBody::thread_send(t1.clone(), "nevermind"))
+    else {
+        panic!("expected ThreadSent");
+    };
+    let _req1 = wait_for_open_question(&f1);
+    index.wait_needs_you_count(1);
+
+    // Thread 2 queues behind Thread 1's prompt.
+    let t2 = create_pi_thread(&client, &repo, "pi", Some(WorkspaceStrategy::Checkout));
+    let f2 = follow(&home, &t2);
+    result(&client, RequestBody::thread_send(t2.clone(), "from t2"));
+    wait_for("t2 marked waiting_project_trust", || {
+        steady
+            .database()
+            .read(|conn| stead_daemon::database::threads::waiting_project_trust(conn, &t2))
+            .unwrap()
+    });
+    index.wait_needs_you_count(1);
+
+    // Withdrawing Thread 1's sole unsent message cancels its prompt, returns it to Idle, and
+    // wakes Thread 2 so Thread 2 now asks the owner.
+    let ResponseBody::ThreadMessageWithdrawn { outcome } = result(
+        &client,
+        RequestBody::ThreadMessageWithdraw {
+            thread_id: t1.clone(),
+            item_id,
+        },
+    ) else {
+        panic!("expected ThreadMessageWithdrawn");
+    };
+    assert_eq!(
+        outcome,
+        stead_protocol::request::WithdrawalOutcome::Withdrawn
+    );
+    index.wait_thread_state(&t1, ThreadState::Idle);
+    assert_eq!(
+        steady
+            .database()
+            .read(|conn| stead_daemon::database::threads::waiting_project_trust(conn, &t1))
+            .unwrap(),
+        None
+    );
+
+    let req2 = wait_for_open_question(&f2);
+    index.wait_needs_you_count(1);
+    index.wait_thread_state(&t2, ThreadState::WaitingOnUser);
+    assert!(pi.launches().is_empty());
+
+    // Answering Thread 2's prompt launches only Thread 2 with `--approve`.
+    answer_trust(&client, &t2, &req2, CHOICE_TRUSTED);
+    index.wait_needs_you_count(0);
+    wait_for_assistant_reply(&f2, "t2 reply");
+    let launches = pi.launches();
+    assert_eq!(launches.len(), 1);
+    assert!(has_flag(&launches[0].1, "--approve"));
+}

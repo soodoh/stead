@@ -455,21 +455,22 @@ fn answer_question_as(
             let project_id = project_id.clone();
             let questions = questions.clone();
             return crate::project_trust::answer_question(
-                tx, by, thread_id, request, project_id, &questions, answers, profiles, now,
+                tx,
+                crate::project_trust::ProjectTrustAnswer {
+                    thread_id,
+                    by,
+                    request,
+                    project_id,
+                    questions: &questions,
+                    answers,
+                },
+                profiles,
+                now,
             );
         }
         RequestPayload::Approval { .. } => return Ok(not_a_question()),
     };
-    let to_harness = |answer: &PromptAnswer| HarnessQuestionAnswer {
-        question_id: QuestionId::new(answer.prompt_id.as_str()),
-        selected: answer
-            .choices
-            .iter()
-            .map(|id| OptionId::new(id.as_str()))
-            .collect(),
-        text: answer.other.clone(),
-    };
-    let harness_answers: Vec<_> = answers.iter().map(to_harness).collect();
+    let harness_answers = to_harness_answers(&answers);
     if let Err(error) = check_answers(questions, &harness_answers) {
         return Ok(invalid_answer(&error.to_string()));
     }
@@ -786,6 +787,23 @@ fn not_a_question() -> Outcome {
 
 fn invalid_answer(message: &str) -> Outcome {
     refuse(ErrorCode::InvalidAnswer, message)
+}
+
+/// Converts protocol [`PromptAnswer`] values into Harness-side [`HarnessQuestionAnswer`] values
+/// for validation with [`check_answers`].
+pub(crate) fn to_harness_answers(answers: &[PromptAnswer]) -> Vec<HarnessQuestionAnswer> {
+    answers
+        .iter()
+        .map(|answer| HarnessQuestionAnswer {
+            question_id: QuestionId::new(answer.prompt_id.as_str()),
+            selected: answer
+                .choices
+                .iter()
+                .map(|id| OptionId::new(id.as_str()))
+                .collect(),
+            text: answer.other.clone(),
+        })
+        .collect()
 }
 
 /// Has a Thread go on in another Harness session, which starts with `start`: at once, or, while a

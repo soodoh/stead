@@ -156,9 +156,9 @@ pub struct HeadlessLaunchRequest {
     /// Stead's fixed instructions text to add to the Harness's own prompt, when enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    /// Whether the owner trusts project-level Harness configuration files in `cwd` (such as pi's
-    /// `.pi/` and `.agents/skills`). `Some(true)` passes `--approve`, `Some(false)` passes
-    /// `--no-approve`, and `None` leaves project trust unset.
+    /// Whether the owner trusts project-level Harness configuration files in `cwd`. Adapters that
+    /// support a project-trust launch override (such as pi's `--approve` and `--no-approve`) apply
+    /// it; `None` leaves project trust unset, and other adapters ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_trust: Option<bool>,
     /// What the Harness profile sets.

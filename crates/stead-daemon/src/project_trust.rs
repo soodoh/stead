@@ -26,8 +26,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use stead_harness::catalogue::Protocol;
 use stead_harness::request::{
-    OptionId, Question, QuestionAnswer as HarnessQuestionAnswer, QuestionId, QuestionOption,
-    RequestId, check_answers,
+    OptionId, Question, QuestionId, QuestionOption, RequestId, check_answers,
 };
 use stead_protocol::Timestamp;
 use stead_protocol::project::{
@@ -47,7 +46,7 @@ use crate::database::{
 };
 use crate::harnesses::Context;
 use crate::profile::{HarnessProfile, Profiles};
-use crate::threads::{add_item, fresh_id, index, queue, refuse};
+use crate::threads::{add_item, fresh_id, index, queue, refuse, to_harness_answers};
 
 /// Prompt id used by Stead's pi project-trust question.
 pub const PROMPT_ID: &str = "project_trust";
@@ -74,6 +73,10 @@ const PI_TRUST_GATED_ENTRIES: &[&str] = &[
 /// Snapshot of database-backed trust inputs re-checked inside `launch::claim_slot`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LaunchTrustSnapshot {
+    /// The Thread's profile slug observed when preparing the launch.
+    pub profile: String,
+    /// Whether `profile` resolved to pi when preparing the launch.
+    pub is_pi: bool,
     /// The Project whose stored trust was read, if any.
     pub project_id: Option<ProjectId>,
     /// The `projects.pi_trust` value observed when preparing the launch.
@@ -92,11 +95,36 @@ pub(crate) enum LaunchTrust {
     Ready {
         /// Effective trust flag for [`HeadlessLaunchRequest::project_trust`](stead_harness::HeadlessLaunchRequest::project_trust).
         project_trust: Option<bool>,
-        /// Snapshot to re-verify inside `claim_slot`, if this launch is for pi.
-        snapshot: Option<LaunchTrustSnapshot>,
+        /// Snapshot to re-verify inside `claim_slot`.
+        snapshot: LaunchTrustSnapshot,
     },
     /// Launch must wait until the owner answers the open project-trust question (or sets trust).
     Waiting,
+    /// Thread metadata changed while checking trust; the caller should re-run the check.
+    Retry,
+}
+
+/// Inputs to [`answer_question`] for settling an open Stead pi project-trust question.
+pub(crate) struct ProjectTrustAnswer<'a> {
+    /// Thread on which the project-trust question is open.
+    pub thread_id: &'a ThreadId,
+    /// Who answered the question (only the owner is permitted).
+    pub by: ResolvedBy,
+    /// Stored open-request row being settled.
+    pub request: StoredRequest,
+    /// Project whose trust decision is being recorded.
+    pub project_id: ProjectId,
+    /// Question schema stored with the open request.
+    pub questions: &'a [Question],
+    /// Answers submitted by the caller.
+    pub answers: Vec<PromptAnswer>,
+}
+
+/// Resolution details written when settling a Stead-owned open project-trust question.
+struct SteadResolution<'a> {
+    status: RequestStatus,
+    by: Option<&'a ResolvedBy>,
+    answer: QuestionAnswer,
 }
 
 /// Builds [`ProjectTrust`] from Stead's stored decision and pi's `trust.json` across active pi
@@ -137,8 +165,7 @@ pub(crate) fn build_status(
 /// - `.agents/skills` in `cwd` or any ancestor directory, except `<user_home>/.agents/skills`.
 pub fn find_trust_gated_files(cwd: &Path, user_home: Option<&Path>) -> Vec<String> {
     let canonical_cwd = canonicalize_best_effort(cwd);
-    let user_agents_skills =
-        user_home.map(|home| canonicalize_best_effort(&home.join(".agents").join("skills")));
+    let canonical_home = user_home.map(canonicalize_best_effort);
 
     let mut found = Vec::new();
     let pi_dir = canonical_cwd.join(".pi");
@@ -149,15 +176,15 @@ pub fn find_trust_gated_files(cwd: &Path, user_home: Option<&Path>) -> Vec<Strin
     }
 
     for ancestor in canonical_cwd.ancestors() {
-        let candidate = ancestor.join(".agents").join("skills");
-        if !candidate.exists() {
+        // Match pi's `trust-manager.js`: compare `<ancestor>/.agents/skills` against
+        // `<canonical_home>/.agents/skills` without canonicalizing `.agents/skills` itself,
+        // so a symlinked `~/.agents/skills -> <repo>/.agents/skills` still requires trust for
+        // `<repo>` while `$HOME` itself never triggers.
+        if canonical_home.as_deref() == Some(ancestor) {
             continue;
         }
-        let canonical_candidate = canonicalize_best_effort(&candidate);
-        if user_agents_skills
-            .as_ref()
-            .is_some_and(|home_skills| *home_skills == canonical_candidate)
-        {
+        let candidate = ancestor.join(".agents").join("skills");
+        if !candidate.exists() {
             continue;
         }
         if ancestor == canonical_cwd {
@@ -172,7 +199,8 @@ pub fn find_trust_gated_files(cwd: &Path, user_home: Option<&Path>) -> Vec<Strin
 
 /// Reads pi's `trust.json` at `trust_file` (never writing or locking it) and returns the nearest
 /// boolean trust entry covering `project_root` (walking ancestors upward from `project_root`),
-/// skipping `null` entries as pi does.
+/// skipping `null` entries as pi does. If duplicate or alias keys resolve to the same ancestor,
+/// any `false` wins.
 pub fn read_pi_trust_file(trust_file: &Path, project_root: &Path) -> Option<ProjectTrustDecision> {
     let raw = fs::read_to_string(trust_file).ok()?;
     let trimmed = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
@@ -181,25 +209,15 @@ pub fn read_pi_trust_file(trust_file: &Path, project_root: &Path) -> Option<Proj
     };
 
     let canonical_root = canonicalize_best_effort(project_root);
-    let mut normalized: Vec<(PathBuf, bool)> = Vec::new();
-    let mut normalized_built = false;
+    let normalized: Vec<(PathBuf, bool)> = entries
+        .iter()
+        .filter_map(|(key, value)| match value {
+            Value::Bool(trusted) => Some((canonicalize_best_effort(Path::new(key)), *trusted)),
+            _ => None,
+        })
+        .collect();
 
     for ancestor in canonical_root.ancestors() {
-        if let Some(key) = ancestor.to_str()
-            && let Some(Value::Bool(trusted)) = entries.get(key)
-        {
-            return Some(ProjectTrustDecision::from_trusted(*trusted));
-        }
-
-        if !normalized_built {
-            normalized_built = true;
-            for (key, value) in &entries {
-                if let Value::Bool(trusted) = value {
-                    normalized.push((canonicalize_best_effort(Path::new(key)), *trusted));
-                }
-            }
-        }
-
         let mut matched: Option<bool> = None;
         for (path, trusted) in &normalized {
             if path == ancestor {
@@ -309,7 +327,8 @@ pub(crate) fn worktree_holds_fork_pr(
 
 /// Checks whether a Thread about to launch its Harness has its pi project trust decided.
 ///
-/// For non-pi profiles, returns `Ready { project_trust: None, snapshot: None }`. For pi profiles,
+/// For non-pi profiles, returns `Ready { project_trust: None, snapshot }` with `is_pi: false` so
+/// `launch::claim_slot` still detects a concurrent switch onto a pi profile. For pi profiles,
 /// enforces fork-PR Worktree untrusting, Stead's stored decision, `trust.json`, and otherwise
 /// checks `cwd` for trust-gated files — opening one per-Project question (or joining an existing
 /// wait) when files exist and no decision is known.
@@ -341,42 +360,58 @@ pub(crate) fn ensure_launch_trust(
     let Ok(profile) = profiles.find(&thread.profile) else {
         return Ok(LaunchTrust::Ready {
             project_trust: None,
-            snapshot: None,
+            snapshot: LaunchTrustSnapshot {
+                profile: thread.profile,
+                is_pi: false,
+                project_id: None,
+                stored: None,
+                holds_fork_pr: false,
+                cwd,
+            },
         });
     };
     if profile.harness.protocol != Protocol::Pi {
         return Ok(LaunchTrust::Ready {
             project_trust: None,
-            snapshot: None,
+            snapshot: LaunchTrustSnapshot {
+                profile: thread.profile,
+                is_pi: false,
+                project_id: None,
+                stored: None,
+                holds_fork_pr: false,
+                cwd,
+            },
         });
     }
 
     let snapshot = LaunchTrustSnapshot {
+        profile: thread.profile.clone(),
+        is_pi: true,
         project_id: project.as_ref().map(|p| p.id.clone()),
         stored,
         holds_fork_pr,
         cwd: cwd.clone(),
     };
 
-    // Checkouts of fork PRs are never trusted, even in a trusted Project, and never ask.
+    // Worktrees holding fork PRs are never trusted, even in a trusted Project, and never ask.
     if holds_fork_pr {
         return Ok(LaunchTrust::Ready {
             project_trust: Some(false),
-            snapshot: Some(snapshot),
+            snapshot,
         });
     }
 
     let Some(project) = project else {
         return Ok(LaunchTrust::Ready {
             project_trust: None,
-            snapshot: Some(snapshot),
+            snapshot,
         });
     };
 
     if let Some(decision) = stored {
         return Ok(LaunchTrust::Ready {
             project_trust: Some(decision.is_trusted()),
-            snapshot: Some(snapshot),
+            snapshot,
         });
     }
 
@@ -385,7 +420,7 @@ pub(crate) fn ensure_launch_trust(
     {
         return Ok(LaunchTrust::Ready {
             project_trust: Some(decision.is_trusted()),
-            snapshot: Some(snapshot),
+            snapshot,
         });
     }
 
@@ -397,52 +432,68 @@ pub(crate) fn ensure_launch_trust(
     if found_files.is_empty() {
         return Ok(LaunchTrust::Ready {
             project_trust: None,
-            snapshot: Some(snapshot),
+            snapshot,
         });
     }
 
     let now = (context.clock)();
     let thread_id = thread_id.clone();
     let project_id = project.id.clone();
+    let expected_profile = thread.profile;
+    let expected_cwd = thread.cwd;
     context.database.write(move |tx| {
-        if db_threads::get(tx, &thread_id)?.is_none()
-            || db_threads::is_archived(tx, &thread_id)?
+        let Some(latest_thread) = db_threads::get(tx, &thread_id)? else {
+            return Ok(LaunchTrust::Waiting);
+        };
+        if db_threads::is_archived(tx, &thread_id)?
             || !outbox::wants_process(tx, &thread_id)?
             || harness_sessions::current(tx, &thread_id)?.process.is_some()
         {
             return Ok(LaunchTrust::Waiting);
         }
+        if latest_thread.profile != expected_profile
+            || latest_thread.cwd != expected_cwd
+            || latest_thread.project_id.as_ref() != Some(&project_id)
+        {
+            return Ok(LaunchTrust::Retry);
+        }
         if worktree_holds_fork_pr(tx, &thread_id, &cwd)? {
             return Ok(LaunchTrust::Ready {
                 project_trust: Some(false),
-                snapshot: Some(LaunchTrustSnapshot {
+                snapshot: LaunchTrustSnapshot {
+                    profile: expected_profile,
+                    is_pi: true,
                     project_id: Some(project_id),
                     stored: db_projects::pi_trust(tx, &project.id)?,
                     holds_fork_pr: true,
                     cwd,
-                }),
+                },
             });
         }
         let Some(latest_project) = db_projects::get(tx, &project_id)? else {
             return Ok(LaunchTrust::Ready {
                 project_trust: None,
-                snapshot: Some(LaunchTrustSnapshot {
+                snapshot: LaunchTrustSnapshot {
+                    profile: expected_profile,
+                    is_pi: true,
                     project_id: None,
                     stored: None,
                     holds_fork_pr: false,
                     cwd,
-                }),
+                },
             });
         };
         if let Some(decision) = db_projects::pi_trust(tx, &latest_project.id)? {
             return Ok(LaunchTrust::Ready {
                 project_trust: Some(decision.is_trusted()),
-                snapshot: Some(LaunchTrustSnapshot {
+                snapshot: LaunchTrustSnapshot {
+                    profile: expected_profile,
+                    is_pi: true,
                     project_id: Some(latest_project.id),
                     stored: Some(decision),
                     holds_fork_pr: false,
                     cwd,
-                }),
+                },
             });
         }
 
@@ -461,18 +512,34 @@ pub(crate) fn ensure_launch_trust(
     })
 }
 
-/// Verifies inside `launch::claim_slot` that database-backed trust inputs have not changed since
-/// [`ensure_launch_trust`] prepared this launch.
+/// Verifies inside `launch::claim_slot` that database-backed trust inputs (including the
+/// Thread's profile and working directory) have not changed since [`ensure_launch_trust`]
+/// prepared this launch.
 pub(crate) fn snapshot_matches(
     tx: &WriteTx<'_>,
     thread_id: &ThreadId,
     snapshot: &LaunchTrustSnapshot,
+    profiles: &Profiles,
 ) -> rusqlite::Result<bool> {
+    let Some(thread) = db_threads::get(tx, thread_id)? else {
+        return Ok(false);
+    };
+    if thread.profile != snapshot.profile || Path::new(&thread.cwd) != snapshot.cwd {
+        return Ok(false);
+    }
+    let current_is_pi = profiles
+        .find(&thread.profile)
+        .is_ok_and(|profile| profile.harness.protocol == Protocol::Pi);
+    if current_is_pi != snapshot.is_pi {
+        return Ok(false);
+    }
+    if !snapshot.is_pi {
+        return Ok(true);
+    }
     if worktree_holds_fork_pr(tx, thread_id, &snapshot.cwd)? != snapshot.holds_fork_pr {
         return Ok(false);
     }
-    let current_project = db_threads::get(tx, thread_id)?.and_then(|thread| thread.project_id);
-    if current_project != snapshot.project_id {
+    if thread.project_id != snapshot.project_id {
         return Ok(false);
     }
     if let Some(project_id) = &snapshot.project_id
@@ -498,7 +565,7 @@ fn open_prompt(
     let text = format!(
         "Trust project-level pi files for {project_label}?\n\nFound: {listed}\n\n\
          Trusted Projects pass `--approve` to pi across every Worktree and pi profile \
-         (except fork PR checkouts). Untrusted Projects pass `--no-approve`."
+         (except fork PR Worktrees). Untrusted Projects pass `--no-approve`."
     );
 
     let question = Question {
@@ -583,26 +650,25 @@ fn open_prompt(
     index::publish(tx, thread_id, profiles, now)
 }
 
-/// Answers an open Stead pi project-trust question on `thread_id`.
+/// Answers an open Stead pi project-trust question on `input.thread_id`.
 ///
-/// Only the owner (never another Thread) may answer. Stores the decision on `project_id`,
+/// Only the owner (never another Thread) may answer. Stores the decision on `input.project_id`,
 /// resolves the prompt in the Thread log and Needs you without queueing any Harness command,
-/// clears `waiting_project_trust` for every Thread waiting on `project_id`, and wakes them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches `threads::answer_question_as` transaction context"
-)]
+/// clears `waiting_project_trust` for every Thread waiting on `input.project_id`, and wakes them.
 pub(crate) fn answer_question(
     tx: &mut WriteTx<'_>,
-    by: ResolvedBy,
-    thread_id: &ThreadId,
-    request: StoredRequest,
-    project_id: ProjectId,
-    questions: &[Question],
-    answers: Vec<PromptAnswer>,
+    input: ProjectTrustAnswer<'_>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<Outcome> {
+    let ProjectTrustAnswer {
+        thread_id,
+        by,
+        request,
+        project_id,
+        questions,
+        answers,
+    } = input;
     if matches!(by, ResolvedBy::Thread { .. }) {
         return Ok(refuse(
             ErrorCode::InvalidAnswer,
@@ -610,18 +676,7 @@ pub(crate) fn answer_question(
         ));
     }
 
-    let harness_answers: Vec<HarnessQuestionAnswer> = answers
-        .iter()
-        .map(|answer| HarnessQuestionAnswer {
-            question_id: QuestionId::new(answer.prompt_id.as_str()),
-            selected: answer
-                .choices
-                .iter()
-                .map(|id| OptionId::new(id.as_str()))
-                .collect(),
-            text: answer.other.clone(),
-        })
-        .collect();
+    let harness_answers = to_harness_answers(&answers);
     if let Err(error) = check_answers(questions, &harness_answers) {
         return Ok(refuse(ErrorCode::InvalidAnswer, &error.to_string()));
     }
@@ -646,9 +701,11 @@ pub(crate) fn answer_question(
         tx,
         thread_id,
         request,
-        RequestStatus::Answered,
-        Some(&by),
-        QuestionAnswer::Answered { answers },
+        SteadResolution {
+            status: RequestStatus::Answered,
+            by: Some(&by),
+            answer: QuestionAnswer::Answered { answers },
+        },
         profiles,
         now,
     )?;
@@ -683,9 +740,11 @@ pub(crate) fn resolve_open_for_project(
             tx,
             &waiting_thread,
             request,
-            RequestStatus::Answered,
-            Some(&by),
-            answer.clone(),
+            SteadResolution {
+                status: RequestStatus::Answered,
+                by: Some(&by),
+                answer: answer.clone(),
+            },
             profiles,
             now,
         )?;
@@ -773,9 +832,11 @@ pub(crate) fn cancel_for_project(
             tx,
             &waiting_thread,
             request,
-            RequestStatus::Cancelled,
-            None,
-            QuestionAnswer::Cancelled,
+            SteadResolution {
+                status: RequestStatus::Cancelled,
+                by: None,
+                answer: QuestionAnswer::Cancelled,
+            },
             profiles,
             now,
         )?;
@@ -784,17 +845,11 @@ pub(crate) fn cancel_for_project(
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "settles one Stead-owned open request inside an active WriteTx"
-)]
 fn settle_stead_question(
     tx: &mut WriteTx<'_>,
     thread_id: &ThreadId,
     request: StoredRequest,
-    status: RequestStatus,
-    by: Option<&ResolvedBy>,
-    answer: QuestionAnswer,
+    resolution: SteadResolution<'_>,
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<()> {
@@ -803,6 +858,7 @@ fn settle_stead_question(
         item_id,
         ..
     } = request;
+    let SteadResolution { status, by, answer } = resolution;
     open_requests::resolve(tx, thread_id, &request_id, status, by, now)?;
     let mut mapping = harness_sessions::mapping(tx, thread_id)?;
     mapping.resolve_request(&request_id);
@@ -958,6 +1014,19 @@ mod tests {
             found,
             vec![repo_under_home.join(".agents/skills").display().to_string()]
         );
+
+        // If ~/.agents/skills is a symlink to <repo>/.agents/skills, pi still gates <repo>
+        // (it compares paths without canonicalizing `.agents/skills` itself) while $HOME does not.
+        let sym_home = scratch.dir("sym-home");
+        let sym_repo = scratch.dir("sym-home/repo");
+        let repo_skills = scratch.dir("sym-home/repo/.agents/skills");
+        fs::create_dir_all(sym_home.join(".agents")).unwrap();
+        std::os::unix::fs::symlink(&repo_skills, sym_home.join(".agents/skills")).unwrap();
+        assert!(find_trust_gated_files(&sym_home, Some(&sym_home)).is_empty());
+        assert_eq!(
+            find_trust_gated_files(&sym_repo, Some(&sym_home)),
+            vec![".agents/skills"]
+        );
     }
 
     #[test]
@@ -997,6 +1066,23 @@ mod tests {
                 "{{\"{}\": true, \"{}\": false}}",
                 parent.display(),
                 repo.display()
+            ),
+        );
+        assert_eq!(
+            read_pi_trust_file(&trust_file, &repo),
+            Some(ProjectTrustDecision::Untrusted)
+        );
+
+        // An alias key (such as a trailing slash or symlink) saying `false` wins over an exact
+        // canonical key saying `true`.
+        let symlink_repo = scratch.0.join("repo-link");
+        std::os::unix::fs::symlink(&repo, &symlink_repo).unwrap();
+        scratch.write(
+            "agent/trust.json",
+            &format!(
+                "{{\"{}\": true, \"{}\": false}}",
+                repo.display(),
+                symlink_repo.display()
             ),
         );
         assert_eq!(

@@ -109,7 +109,7 @@ fn claim_slot(
         return Ok(Claim::Retry);
     }
     if let Some(snapshot) = &claim.expected_project_trust
-        && !crate::project_trust::snapshot_matches(tx, thread_id, snapshot)?
+        && !crate::project_trust::snapshot_matches(tx, thread_id, snapshot, profiles)?
     {
         return Ok(Claim::Retry);
     }
@@ -181,8 +181,18 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
                 LaunchTrust::Ready {
                     project_trust,
                     snapshot,
-                } => (project_trust, snapshot),
+                } => (project_trust, Some(snapshot)),
                 LaunchTrust::Waiting => return Ok(None),
+                LaunchTrust::Retry => {
+                    attempt += 1;
+                    if attempt >= MAX_PREPARE_RETRIES {
+                        return Err(io::Error::other(
+                            "Thread state changed repeatedly while checking project trust",
+                        )
+                        .into());
+                    }
+                    continue;
+                }
             };
         let now = (context.clock)();
         let holder_id = HolderId::new(random::ulid(now)?.to_string())?;
@@ -4353,6 +4363,221 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_claim_retries_when_thread_switches_from_non_pi_to_pi_during_prepare_window() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use stead_protocol::Timestamp;
+        use stead_protocol::thread::{AccessLevel, Thread, ThreadOptions, ThreadState};
+
+        use crate::database::{Database, MIGRATIONS, harness_sessions, outbox, threads};
+        use crate::profile::ProfileSource;
+        use crate::project_trust::{LaunchTrust, ensure_launch_trust};
+        use crate::settings::files::SettingsFiles;
+        use crate::settings::registry;
+        use crate::settings::watch::Watcher;
+        use crate::threads as daemon_threads;
+
+        let dir = std::env::temp_dir().join(format!(
+            "stead-launch-trust-profile-race-{}",
+            crate::random::uuid().unwrap()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_claude = dir.join("fake-claude");
+        let fake_pi = dir.join("fake-pi");
+        for bin in [&fake_claude, &fake_pi] {
+            fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let config_path = dir.join("steady.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "[profiles.claude]\nharness = \"claude\"\nbinary_path = \"{}\"\nhome = \"{}\"\n\n\
+                 [profiles.pi]\nharness = \"pi\"\nbinary_path = \"{}\"\nhome = \"{}\"\n",
+                fake_claude.display(),
+                dir.join("claude-home").display(),
+                fake_pi.display(),
+                dir.join("pi-home").display(),
+            ),
+        )
+        .unwrap();
+
+        let db = Database::open(
+            &dir.join("steady.db"),
+            &dir.join("progress"),
+            MIGRATIONS,
+            Timestamp::from_unix_millis(0).unwrap(),
+            |_| (),
+        )
+        .unwrap();
+        let files = Arc::new(SettingsFiles::new(
+            config_path,
+            dir.join("secrets.json"),
+            registry(),
+        ));
+        let watcher = Watcher::start(Arc::clone(&files), |_| ()).unwrap();
+        let profile_source = ProfileSource {
+            settings: watcher.settings().clone(),
+            files,
+            variables: Arc::new(|name| (name == "HOME").then(|| "/home/dev".into())),
+        };
+        let now = Timestamp::from_unix_millis(10_000).unwrap();
+        let thread_id = ThreadId::new("thread-profile-race");
+
+        db.write({
+            let thread_id = thread_id.clone();
+            move |tx| {
+                threads::create(
+                    tx,
+                    &Thread {
+                        id: thread_id.clone(),
+                        project_id: None,
+                        cwd: "/".to_owned(),
+                        title: None,
+                        state: ThreadState::Idle,
+                        profile: "claude".to_owned(),
+                        model: None,
+                        effort: None,
+                        model_options: BTreeMap::new(),
+                        access_level: AccessLevel::FullAccess,
+                        plan_mode: false,
+                        parent: None,
+                    },
+                    now,
+                )?;
+                harness_sessions::create_first(tx, &thread_id)?;
+                outbox::push(
+                    tx,
+                    &thread_id,
+                    &Command::prompt_text(CommandId::new("cmd-1"), "hello"),
+                )
+            }
+        })
+        .unwrap();
+
+        let paths = crate::paths::Paths {
+            runtime: dir.clone(),
+            data: dir.clone(),
+            state: dir.clone(),
+            config: dir.clone(),
+        };
+        let lock = crate::lock::InstanceLock::acquire(&dir.join("steady.lock")).unwrap();
+        let context = Context::for_test(db, profile_source, paths, lock, now);
+
+        // 1. Trust check runs while Thread is on `claude` -> Ready with `is_pi: false` snapshot.
+        let LaunchTrust::Ready {
+            project_trust,
+            snapshot,
+        } = ensure_launch_trust(&context, &thread_id).unwrap()
+        else {
+            panic!("expected Ready for claude");
+        };
+        assert_eq!(project_trust, None);
+        assert!(!snapshot.is_pi);
+
+        // 2. Concurrent `ThreadSetOptions` switches the Thread to `pi` before `prepare`/`claim_slot`.
+        context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| {
+                    daemon_threads::set_options(
+                        tx,
+                        &thread_id,
+                        ThreadOptions {
+                            profile: Some("pi".to_owned()),
+                            ..ThreadOptions::default()
+                        },
+                        None,
+                        &profiles,
+                        now,
+                    )
+                }
+            })
+            .unwrap();
+
+        // 3. `prepare` now sees `pi` (with stale `project_trust: None`), so `claim_slot` MUST
+        //    return `Claim::Retry` rather than launching `pi` without a pi trust check.
+        let holder_id = HolderId::new("01JFQ0000000000000000000B1").unwrap();
+        let holder_paths =
+            HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id);
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_paths.socket, None)
+            .unwrap()
+            .expect("prepare succeeds");
+        let Prepared {
+            built:
+                Built {
+                    adapter,
+                    opening: bodies,
+                    launched_with,
+                    stead_mcp,
+                    session_instructions_fingerprint,
+                    process_instructions_fingerprint,
+                    ..
+                },
+            native_id,
+            continuation_key,
+            runs_with,
+            awaits_options,
+            expected_session,
+            ..
+        } = prepared;
+        let mut process = Process::new(holder_id.clone(), holder_paths.socket.clone(), adapter, 0);
+        let changes = bodies.clone();
+        let opening_cmds = bodies
+            .into_iter()
+            .enumerate()
+            .map(|(i, body)| Command::new(CommandId::new(format!("open-{i}")), body))
+            .collect();
+        let opening = process.digest(Vec::new(), opening_cmds, now, None).unwrap();
+        let claim = PendingClaim {
+            holder: Holder {
+                id: holder_id.clone(),
+                kind: HolderKind::Pipe,
+                owner: HolderOwner::Thread(thread_id.clone()),
+                paths: holder_paths,
+                pid: None,
+                protocol_version: None,
+                state: HolderState::Spawning,
+                cursor: 0,
+            },
+            expected_session,
+            expected_project_trust: Some(snapshot),
+            native_id,
+            continuation_key,
+            session_process: SessionProcess {
+                holder_id,
+                adapter_state: opening.adapter_state,
+                runs_with: Some(runs_with),
+                stale: false,
+                replace_now: false,
+            },
+            launched_with,
+            awaits_options,
+            changes,
+            opening_inputs: opening.inputs,
+            opening_events: opening.events,
+            opening_saves_session: opening.saves_session,
+            stead_mcp,
+            session_instructions_fingerprint,
+            process_instructions_fingerprint,
+        };
+        let claimed = context
+            .database
+            .write({
+                let thread_id = thread_id.clone();
+                let profiles = context.profiles.current();
+                move |tx| claim_slot(tx, &thread_id, claim, &profiles, now)
+            })
+            .unwrap();
+        assert_eq!(claimed, Claim::Retry);
 
         let _ = fs::remove_dir_all(&dir);
     }

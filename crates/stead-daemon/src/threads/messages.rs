@@ -447,7 +447,15 @@ pub fn withdraw(
     if outbox::take_back(tx, &command_id)? {
         end_unsent(tx, thread_id, &mut mapping, &command_id, item_id, now)?;
         harness_sessions::set_mapping(tx, thread_id, &mapping)?;
-        threads::set_state(tx, thread_id, mapping.thread_state())?;
+        if !mapping.is_working_visible()
+            && outbox::accepted(tx, thread_id)?.is_empty()
+            && threads::waiting_project_trust(tx, thread_id)?.is_some()
+        {
+            crate::project_trust::cancel_thread(tx, thread_id, now)?;
+            mapping = harness_sessions::mapping(tx, thread_id)?;
+        } else {
+            threads::set_state(tx, thread_id, mapping.thread_state())?;
+        }
         threads::touch_activity(tx, thread_id, now)?;
         queue::advance(tx, thread_id, &mapping, profiles, now)?;
         index::publish(tx, thread_id, profiles, now)?;

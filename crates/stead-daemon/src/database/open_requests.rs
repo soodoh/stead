@@ -152,21 +152,7 @@ pub fn record_open(
             (request_id, item_id, RequestPayload::Question { questions })
         }
     };
-    tx.prepare_cached(
-        "INSERT INTO open_requests (thread_id, request_id, item_id, payload, status)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT (thread_id, request_id) DO UPDATE
-         SET item_id = excluded.item_id, payload = excluded.payload, status = excluded.status,
-             resolved_by = NULL",
-    )?
-    .execute(params![
-        thread_id.as_str(),
-        request_id.as_str(),
-        item_id.as_str(),
-        json::encode(&payload)?,
-        json::encode(&RequestStatus::Open)?,
-    ])?;
-    add_to_needs_you(tx, thread_id, request_id, item_id, now)
+    insert_open(tx, thread_id, request_id, item_id, &payload, now)
 }
 
 /// Records an opened Stead pi project-trust question for `project_id` on `thread_id`, and
@@ -184,6 +170,17 @@ pub fn record_project_trust(
         project_id: project_id.clone(),
         questions,
     };
+    insert_open(tx, thread_id, request_id, item_id, &payload, now)
+}
+
+fn insert_open(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    request_id: &RequestId,
+    item_id: &ItemId,
+    payload: &RequestPayload,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO open_requests (thread_id, request_id, item_id, payload, status)
          VALUES (?1, ?2, ?3, ?4, ?5)
@@ -195,7 +192,7 @@ pub fn record_project_trust(
         thread_id.as_str(),
         request_id.as_str(),
         item_id.as_str(),
-        json::encode(&payload)?,
+        json::encode(payload)?,
         json::encode(&RequestStatus::Open)?,
     ])?;
     add_to_needs_you(tx, thread_id, request_id, item_id, now)
@@ -216,18 +213,7 @@ pub fn open_project_trust_for_project(
         )?
         .query_map(
             params![json::encode(&RequestStatus::Open)?, project_id.as_str()],
-            |row| {
-                Ok((
-                    ThreadId::new(row.get::<_, String>(0)?),
-                    StoredRequest {
-                        request_id: RequestId::new(row.get::<_, String>(1)?),
-                        item_id: ItemId::new(row.get::<_, String>(2)?),
-                        payload: json::get(row, 3)?,
-                        status: json::get(row, 4)?,
-                        resolved_by: json::get_optional(row, 5)?,
-                    },
-                ))
-            },
+            |row| Ok((ThreadId::new(row.get::<_, String>(0)?), decode_at(row, 1)?)),
         )?
         .collect()
 }
@@ -247,18 +233,7 @@ pub fn open_project_trust_on_thread(
         )?
         .query_map(
             params![thread_id.as_str(), json::encode(&RequestStatus::Open)?],
-            |row| {
-                Ok((
-                    ProjectId::new(row.get::<_, String>(0)?),
-                    StoredRequest {
-                        request_id: RequestId::new(row.get::<_, String>(1)?),
-                        item_id: ItemId::new(row.get::<_, String>(2)?),
-                        payload: json::get(row, 3)?,
-                        status: json::get(row, 4)?,
-                        resolved_by: json::get_optional(row, 5)?,
-                    },
-                ))
-            },
+            |row| Ok((ProjectId::new(row.get::<_, String>(0)?), decode_at(row, 1)?)),
         )?
         .collect()
 }
@@ -391,11 +366,15 @@ fn first_with_words(names: &[&str], fallback: &str) -> String {
 }
 
 fn decode(row: &Row<'_>) -> rusqlite::Result<StoredRequest> {
+    decode_at(row, 0)
+}
+
+fn decode_at(row: &Row<'_>, offset: usize) -> rusqlite::Result<StoredRequest> {
     Ok(StoredRequest {
-        request_id: RequestId::new(row.get::<_, String>(0)?),
-        item_id: ItemId::new(row.get::<_, String>(1)?),
-        payload: json::get(row, 2)?,
-        status: json::get(row, 3)?,
-        resolved_by: json::get_optional(row, 4)?,
+        request_id: RequestId::new(row.get::<_, String>(offset)?),
+        item_id: ItemId::new(row.get::<_, String>(offset + 1)?),
+        payload: json::get(row, offset + 2)?,
+        status: json::get(row, offset + 3)?,
+        resolved_by: json::get_optional(row, offset + 4)?,
     })
 }
