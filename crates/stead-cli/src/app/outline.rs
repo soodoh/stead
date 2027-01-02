@@ -152,7 +152,7 @@ pub struct TabLabel {
 }
 
 /// Rows that fold together.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Group {
     /// What the fold is kept under in the client state, which no other group may have.
     pub name: String,
@@ -165,7 +165,7 @@ pub struct Group {
 }
 
 /// One row of a group.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     /// What it is, which no other row may have. The selection keeps to it as rows come and go.
     pub id: String,
@@ -181,6 +181,13 @@ pub struct Row {
     pub url: Option<String>,
     /// The keys that act on it, for the bottom line.
     pub hints: Vec<Hint>,
+    /// A line over it, which can't be selected, such as what the rows from here on are.
+    pub heading: Option<String>,
+    /// Whether it belongs to the row over it: it is set in further, and its group doesn't count
+    /// it.
+    pub nested: bool,
+    /// Whether it is dimmed, as what it says may no longer be so.
+    pub dim: bool,
 }
 
 /// A key, and what it does.

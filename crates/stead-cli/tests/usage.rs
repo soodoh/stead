@@ -1,16 +1,18 @@
-//! The Usage page's Cost & tokens tab against the scripted fake Steady.
+//! The Usage page's two tabs, Quota and Cost & tokens, against the scripted fake Steady.
 
 mod common;
 
 use common::app_driver::{AppDriver, SIZES, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
-use ratatui::style::Color;
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::style::{Color, Modifier};
 use serde_json::{Value, json};
 use stead_cli::app::pages::route::{PageRoute, PageTab};
 use stead_cli::config::ClientState;
 use stead_client::ClientEvent;
-use stead_protocol::request::{ErrorCode, Outcome, Page, RequestBody, RequestError, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, Outcome, Page, RequestBody, RequestError, ResponseBody, ViewedObject,
+};
 use stead_protocol::thread_log::ThreadId;
 use stead_protocol::usage_report::{UsageReport, UsageReportRequest};
 
@@ -787,4 +789,328 @@ fn figures_that_do_not_fit_scroll_and_there_is_nothing_to_search() {
 
     press(&mut driver, "/x");
     assert_hides(&driver, "/x");
+}
+
+/// A `quota` record that `harness` reported three minutes ago, for `profiles`, with a window for
+/// each name, percentage used and reset.
+fn quota(account: &str, profiles: &[&str], windows: &[(&str, u32, Option<&str>)]) -> Value {
+    let windows: Vec<Value> = windows
+        .iter()
+        .map(|(name, used, resets_at)| {
+            json!({ "name": name, "used": used, "limit": 100, "resets_at": resets_at })
+        })
+        .collect();
+    json!({
+        "account": account,
+        "windows": windows,
+        "source": { "type": "harness", "harness": "claude" },
+        "updated_at": "2026-12-24T11:57:00.000Z",
+        "stale_after_secs": 900,
+        "profiles": profiles,
+    })
+}
+
+/// A Steady with the quota of three billing accounts. `work`'s 7-day window is the tightest, then
+/// `corp`'s, then `gemini`'s, whose `agy usage` reading is stale.
+fn a_steady_with_quota() -> FakeSteady {
+    let steady = a_steady_that_reports(a_report());
+    let mut gemini = quota("gemini", &["agy"], &[("5h", 20, None)]);
+    gemini["source"] = json!({ "type": "agy_usage" });
+    gemini["updated_at"] = json!("2026-12-24T10:00:00.000Z");
+    gemini["stale_after_secs"] = json!(600);
+    gemini["stale"] = json!(true);
+    steady.upsert_index_record("quota", "gemini", gemini);
+    let mut corp = quota(
+        "corp",
+        &["pi"],
+        &[("weekly", 40, Some("2026-12-28T00:00:00.000Z"))],
+    );
+    corp["source"] = json!({ "type": "http", "id": "proxy" });
+    steady.upsert_index_record("quota", "corp", corp);
+    let work = quota(
+        "work",
+        &["claude", "claude-max"],
+        &[
+            ("5h", 62, Some("2026-12-24T14:15:00.000Z")),
+            ("7d", 91, Some("2026-12-27T19:00:00.000Z")),
+            ("monthly", 12, None),
+        ],
+    );
+    steady.upsert_index_record("quota", "work", work);
+    steady
+}
+
+/// Puts a Thread of `profile` into the Project, waiting for a reset at 09:15 in New York, with
+/// what `more` adds to its record.
+fn waiting(steady: &FakeSteady, id: &str, title: &str, profile: &str, more: Value) {
+    let mut thread = json!({
+        "cwd": "/work/stead",
+        "title": title,
+        "profile": profile,
+        "state": "waiting_for_reset",
+        "resets_at": "2026-12-24T14:15:00.000Z",
+        "project_id": "stead",
+        "updated_at": "2026-12-24T11:00:00.000Z",
+    });
+    let record = thread.as_object_mut().unwrap();
+    record.extend(more.as_object().unwrap().clone());
+    steady.upsert_index_record("thread", id, thread);
+    steady.append_thread_log(&ThreadId::new(id), []);
+}
+
+fn open_quota(steady: &FakeSteady) -> Driver {
+    let mut driver = start(steady, ClientState::default());
+    driver.open_page(PageRoute::tab(PageTab::Quota));
+    driver
+}
+
+#[test]
+fn quota_has_a_row_for_each_billing_account_with_the_tightest_first() {
+    let driver = open_quota(&a_steady_with_quota());
+    assert_order(&driver, &["work", "corp", "gemini"]);
+    let work = line_with(&driver, "work");
+    assert!(work.contains("7d 9% left"), "{work}");
+    assert!(work.contains("in 79h 00m"), "{work}");
+    assert!(line_with(&driver, "corp").contains("◈"));
+    assert!(line_with(&driver, "gemini").contains("5h 80% left"));
+}
+
+#[test]
+fn the_selected_accounts_detail_has_every_window_and_where_the_reading_is_from() {
+    let driver = open_quota(&a_steady_with_quota());
+    for (window, figure) in [
+        ("5h", "38% left"),
+        ("7d", "9% left"),
+        ("monthly", "88% left"),
+    ] {
+        let line = line_with(&driver, &format!("{window}  "));
+        assert!(line.contains('░'), "{line}");
+        assert_shows(&driver, figure);
+    }
+    // Relative and absolute.
+    assert_shows(&driver, "resets 09:15 (in 2h 15m)");
+    assert_shows(&driver, "resets Dec 27 14:00 (in 79h 00m)");
+    assert_shows(&driver, "Source: claude harness");
+    assert_shows(&driver, "Age: 3m");
+    assert_shows(&driver, "Profiles: claude, claude-max");
+}
+
+/// The column and row of the first `text` on the screen.
+#[track_caller]
+fn find(driver: &Driver, text: &str) -> (u16, u16) {
+    let screen = driver.screen();
+    let found = screen.lines().enumerate().find_map(|(row, line)| {
+        let line = line.trim_start_matches('"');
+        Some((row, line[..line.find(text)?].chars().count()))
+    });
+    let (row, column) = found.unwrap_or_else(|| panic!("no {text:?} in:\n{screen}"));
+    (u16::try_from(column).unwrap(), u16::try_from(row).unwrap())
+}
+
+#[track_caller]
+fn click_on(driver: &mut Driver, text: &str) {
+    let (column, row) = find(driver, text);
+    driver.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+/// Whether the first cell of `text` on the screen is dimmed.
+#[track_caller]
+fn is_dimmed(driver: &Driver, text: &str) -> bool {
+    let at = find(driver, text);
+    driver.buffer()[at].modifier.contains(Modifier::DIM)
+}
+
+#[test]
+fn a_stale_reading_is_dimmed_with_its_age() {
+    let driver = open_quota(&a_steady_with_quota());
+    assert!(line_with(&driver, "gemini").contains("2h old"));
+    assert!(is_dimmed(&driver, "gemini"));
+    assert!(!is_dimmed(&driver, "corp"));
+    assert_hides(&driver, "3m old");
+}
+
+#[test]
+fn a_reading_goes_stale_once_it_is_older_than_it_stays_good_for() {
+    let steady = a_steady_with_quota();
+    let mut driver = open_quota(&steady);
+    // Read at 11:57 and good for 15 minutes, as a Harness's report is.
+    driver.tick_at(11 * 60_000);
+    assert_hides(&driver, "14m old");
+    assert!(!is_dimmed(&driver, "corp"));
+    driver.tick_at(12 * 60_000);
+    assert!(line_with(&driver, "corp").contains("15m old"));
+    assert!(is_dimmed(&driver, "corp"));
+    assert_shows(&driver, "Age: 15m (stale)");
+}
+
+#[test]
+fn the_times_to_a_reset_move_on_while_the_tab_shows() {
+    let mut driver = open_quota(&a_steady_with_quota());
+    driver.tick_at(60_000);
+    assert_shows(&driver, "resets 09:15 (in 2h 14m)");
+    assert_shows(&driver, "Age: 4m");
+}
+
+#[test]
+fn threads_that_wait_for_a_reset_are_listed_under_their_account() {
+    let steady = a_steady_with_quota();
+    waiting(
+        &steady,
+        "deploy",
+        "Deploy the docs",
+        "claude-max",
+        json!({}),
+    );
+    waiting(&steady, "port", "Port the parser", "pi", json!({}));
+    waiting(
+        &steady,
+        "old",
+        "Old work",
+        "pi",
+        json!({ "archived": true }),
+    );
+    let driver = open_quota(&steady);
+    assert_order(
+        &driver,
+        &[
+            "7d 9% left",
+            "Waiting for a reset",
+            "↳ Deploy the docs",
+            "corp",
+            "↳ Port the parser",
+            "gemini",
+        ],
+    );
+    let body = driver.screen();
+    assert!(
+        line_with(&driver, "↳ Port the parser").contains("in 2h 15m"),
+        "{body}"
+    );
+    assert!(
+        !line_with(&driver, "↳ Deploy the docs").contains("Run"),
+        "{body}"
+    );
+    // Nor an idle Thread, nor an archived one.
+    assert!(!body.contains("↳ Fix the build"), "{body}");
+    assert!(!body.contains("↳ Old work"), "{body}");
+    // The group counts the accounts.
+    assert!(line_with(&driver, "Billing accounts").contains("3"));
+}
+
+#[test]
+fn a_workflows_waiting_thread_shows_its_run_and_step() {
+    let steady = a_steady_with_quota();
+    let origin = json!({ "run_id": "run-7", "step": "implement" });
+    waiting(&steady, "triage", "Triage the issue", "pi", origin);
+    let driver = open_quota(&steady);
+    let line = line_with(&driver, "↳ Triage the issue");
+    assert!(line.contains("Run: run-7 · step implement"), "{line}");
+}
+
+#[test]
+fn enter_opens_a_waiting_thread() {
+    let steady = a_steady_with_quota();
+    waiting(&steady, "port", "Port the parser", "pi", json!({}));
+    for size in SIZES {
+        let mut driver = open_quota(&steady);
+        driver.resize(size);
+        // The tightest account, the next one, then its Thread.
+        press(&mut driver, "jj");
+        assert_shows(&driver, "open its Thread");
+        driver.key(KeyCode::Enter);
+        assert_shows(&driver, "/ Port the parser");
+    }
+}
+
+#[test]
+fn the_search_goes_by_accounts_and_by_waiting_threads() {
+    let steady = a_steady_with_quota();
+    waiting(&steady, "port", "Port the parser", "pi", json!({}));
+    let mut driver = open_quota(&steady);
+    press(&mut driver, "/parser");
+    assert_shows(&driver, "corp");
+    assert_shows(&driver, "↳ Port the parser");
+    assert_hides(&driver, "gemini");
+    driver.key(KeyCode::Esc);
+    press(&mut driver, "/gem");
+    assert_shows(&driver, "gemini");
+    assert_hides(&driver, "corp");
+    press(&mut driver, "x");
+    assert_shows(&driver, "Nothing matches the search and the filters.");
+}
+
+#[test]
+fn a_steady_without_quota_says_so() {
+    let driver = open_quota(&a_steady_that_reports(a_report()));
+    assert_shows(&driver, "No quota has been reported.");
+}
+
+#[test]
+fn percent_switches_the_page_and_the_statusline_between_left_and_used() {
+    let steady = a_steady_with_quota();
+    let mut driver = start(&steady, ClientState::default());
+    driver.save_config("# Mine.\n[sidebar]\nhidden = false\n");
+    // The Thread's profile is Claude's, which bills to `work`.
+    assert_shows(&driver, "9% left");
+    driver.open_page(PageRoute::tab(PageTab::Quota));
+    assert_shows(&driver, "% show used");
+
+    press(&mut driver, "%");
+    let saved = driver.saved_config();
+    assert!(saved.starts_with("# Mine.\n"), "{saved}");
+    assert!(saved.contains("[usage]\nshow = \"used\""), "{saved}");
+    assert!(line_with(&driver, "work").contains("7d 91% used"));
+    assert_shows(&driver, "62% used");
+    assert_shows(&driver, "% show left");
+    press(&mut driver, "%");
+    assert!(driver.saved_config().contains("show = \"left\""));
+    assert!(line_with(&driver, "work").contains("7d 9% left"));
+
+    // The statusline under the Thread's composer follows.
+    press(&mut driver, "%");
+    click_on(&mut driver, "Fix the build");
+    assert_shows(&driver, "91% used");
+    assert_hides(&driver, "% left");
+}
+
+#[test]
+fn percent_leaves_a_file_that_has_changed_unnoticed_as_it_is() {
+    let mut driver = open_quota(&a_steady_with_quota());
+    driver.write_config_unnoticed("[usage]\nshow = \"used\"\n# By hand.\n");
+    press(&mut driver, "%");
+    assert_shows(&driver, "config.toml wasn't changed: the file has changed");
+    assert_eq!(
+        driver.saved_config(),
+        "[usage]\nshow = \"used\"\n# By hand.\n"
+    );
+    // The page shows what the file says now, and `%` goes on from there.
+    assert!(line_with(&driver, "work").contains("91% used"));
+    press(&mut driver, "%");
+    assert!(driver.saved_config().contains("show = \"left\""));
+}
+
+#[test]
+fn the_quota_tab_looks_right_at_each_size() {
+    let steady = a_steady_with_quota();
+    waiting(&steady, "port", "Port the parser", "pi", json!({}));
+    let origin = json!({ "run_id": "run-7", "step": "implement" });
+    waiting(&steady, "triage", "Triage the issue", "claude", origin);
+    let mut driver = open_quota(&steady);
+    assert_app_snapshots!(driver, "quota");
+    // It reads the index: Steady is told that the page is looked at, and asked for no report.
+    steady.wait_for_request(|body| {
+        matches!(
+            body,
+            RequestBody::ViewActivity {
+                object: ViewedObject::Page { page: Page::Usage },
+                ..
+            }
+        )
+    });
+    assert_eq!(asked(&steady), []);
 }

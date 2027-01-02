@@ -127,6 +127,7 @@ fn sheet_lines(sheet: &Sheet, width: u16) -> Vec<Shown> {
         ..
     } = &sheet.row;
     let mut lines = Vec::new();
+    let dim = sheet.row.dim;
     for (at, mut shown) in wrapped(&one_line(title), GUTTER, width)
         .into_iter()
         .enumerate()
@@ -136,7 +137,11 @@ fn sheet_lines(sheet: &Sheet, width: u16) -> Vec<Shown> {
         if at == 0 {
             shown.line.spans[0] = row_mark(&sheet.row);
         }
-        shown.line = shown.line.bold();
+        shown.line = if dim {
+            shown.line.dim()
+        } else {
+            shown.line.bold()
+        };
         lines.push(shown);
     }
     let dimmed = |shown: Shown| Shown {
@@ -349,6 +354,13 @@ fn body(outline: &Outline, selected: Option<&Target>, area: Rect) -> Vec<Shown> 
         });
         for row in group.rows.iter().filter(|_| !group.folded) {
             let is_selected = selected == Some(&Target::Row(row.id.clone()));
+            if let Some(heading) = &row.heading {
+                let heading = wrapped(&one_line(heading), TITLE, area.width);
+                lines.extend(heading.into_iter().map(|shown| Shown {
+                    line: shown.line.dim(),
+                    ..shown
+                }));
+            }
             let start = lines.len();
             let part = Some(Part::Row(row.id.clone()));
             lines.push(Shown {
@@ -402,7 +414,8 @@ fn mark(is_selected: bool) -> Span<'static> {
 
 fn heading(group: &Group, is_selected: bool, width: u16) -> Line<'static> {
     let chevron = if group.folded { "▸ " } else { "▾ " };
-    let count = format!("{} ", group.rows.len()).dim();
+    let count = group.rows.iter().filter(|row| !row.nested).count();
+    let count = format!("{count} ").dim();
     let title = one_line(&group.title).bold();
     let left = vec![mark(is_selected), chevron.dim(), title];
     let line = spread(left, vec![count], width);
@@ -411,7 +424,8 @@ fn heading(group: &Group, is_selected: bool, width: u16) -> Line<'static> {
 
 fn title(row: &Row, is_selected: bool, width: u16) -> Shown {
     let (text, right) = (one_line(&row.title), one_line(&row.right));
-    let start = usize::from(TITLE);
+    let indent = if row.nested { INDENT * 2 } else { INDENT };
+    let start = usize::from(TITLE - INDENT + indent);
     // The title keeps as much as it needs of the left half. The end of the right side says the
     // most, such as where a setting comes from.
     let kept = (start + text.width()).min(usize::from(width) / 2);
@@ -429,11 +443,12 @@ fn title(row: &Row, is_selected: bool, width: u16) -> Shown {
     links.extend(right_links.into_iter().map(|link| link.shifted(room + 1)));
     let left = vec![
         mark(is_selected),
-        " ".repeat(INDENT.into()).into(),
+        " ".repeat(indent.into()).into(),
         row_mark(row),
         text.into(),
     ];
     let line = spread(left, vec![right], width);
+    let line = if row.dim { line.dim() } else { line };
     Shown {
         line: if is_selected { line.reversed() } else { line },
         links,

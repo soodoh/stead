@@ -285,8 +285,7 @@ pub fn format_segment(
         SegmentName::Usage => {
             let quota = ctx.quota?;
             let window = tightest_window(&quota.windows)?;
-            let ratio = (window.used / window.limit).clamp(0.0, 1.0);
-            let used_pct = (ratio * 100.0).round() as u32;
+            let used_pct = used_percent(window);
             let left_pct = 100u32.saturating_sub(used_pct);
             let (percent, label) = match config.usage.show {
                 UsageFigure::Left => (left_pct, "left"),
@@ -489,11 +488,22 @@ pub fn format_options(
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+/// Whether a window says how much of it is used.
+pub(crate) fn is_measured(window: &QuotaWindow) -> bool {
+    window.limit.is_finite() && window.limit > 0.0 && window.used.is_finite()
+}
+
+/// How much of a [valid](tightest_window) window is used, in whole percent.
+pub(crate) fn used_percent(window: &QuotaWindow) -> u32 {
+    let ratio = (window.used / window.limit).clamp(0.0, 1.0);
+    (ratio * 100.0).round() as u32
+}
+
 /// Returns the tightest valid quota window (highest `used / limit`, tie-breaking by earliest reset).
 pub fn tightest_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
     windows
         .iter()
-        .filter(|w| w.limit.is_finite() && w.limit > 0.0 && w.used.is_finite())
+        .filter(|w| is_measured(w))
         .enumerate()
         .max_by(|(idx_a, a), (idx_b, b)| {
             let ratio_a = (a.used / a.limit).clamp(0.0, 1.0);
@@ -511,7 +521,7 @@ pub fn tightest_window(windows: &[QuotaWindow]) -> Option<&QuotaWindow> {
         .map(|(_, window)| window)
 }
 
-fn quota_source_icon(config: &Config, source: &QuotaSource) -> String {
+pub(crate) fn quota_source_icon(config: &Config, source: &QuotaSource) -> String {
     match source {
         QuotaSource::Harness { harness } => harness_badge(&config.harness, harness).icon,
         QuotaSource::AgyUsage => harness_badge(&config.harness, "agy").icon,
@@ -656,11 +666,7 @@ impl<'a> OwnedStatusline<'a> {
 
 pub(crate) fn owned_from_view<'a>(view: &'a ViewState<'a>) -> Option<OwnedStatusline<'a>> {
     let (id, record) = view.open_thread_record()?;
-    let quota = view
-        .settings
-        .profile_billing_account(&record.profile)
-        .and_then(|account| view.index.quota_for_account(account))
-        .or_else(|| view.index.quota_for_profile(&record.profile));
+    let quota = view.quota_of_profile(&record.profile);
     let (context_used, context_window) = latest_context_usage(view);
     let git = view.index.git_status(id).map(statusline_git);
     let environment = view.environment.to_string();
