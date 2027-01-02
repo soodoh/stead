@@ -12,8 +12,8 @@ use unicode_width::UnicodeWidthStr;
 use super::{ACCENT, horizontal, spread};
 use crate::app::ViewState;
 use crate::app::welcome::{
-    HarnessMigration, MigrationMode, MigrationPhase, ProjectSection, RootPreview, Welcome,
-    WelcomeStep,
+    HarnessMigration, MigrationMode, MigrationPhase, ProjectSection, RootPreview, SourceTotals,
+    Welcome, WelcomeStep,
 };
 use crate::text::{one_line, truncate, truncate_start};
 
@@ -456,11 +456,63 @@ fn draw_migration(frame: &mut Frame<'_>, welcome: &Welcome, area: Rect) {
         if let Some(item) = welcome.migrations.get(welcome.migration_selected) {
             let mut detail = Vec::new();
             let t = item.totals();
-            if let MigrationPhase::Failed(err) = &item.phase {
+            let failed = matches!(&item.phase, MigrationPhase::Failed { .. });
+            if let MigrationPhase::Failed { message: err, .. } = &item.phase {
                 detail.push(Line::from(
-                    truncate(&format!("error: {err}"), detail_area.width.into()).red(),
+                    truncate(
+                        &format!("error: {}", one_line(err)),
+                        detail_area.width.into(),
+                    )
+                    .red(),
                 ));
-            } else {
+            }
+            let show_counts = !failed || !t.is_empty();
+            let sources = item.display_sources();
+            let homes_line = sources.and_then(|sources| {
+                let homes: Vec<String> = sources
+                    .iter()
+                    .map(|s| match &s.failed {
+                        Some(err) => {
+                            let cleaned = one_line(err);
+                            let trimmed = cleaned.trim();
+                            if trimmed.is_empty() {
+                                format!("{} (failed)", one_line(&s.home))
+                            } else {
+                                format!("{} (failed: {trimmed})", one_line(&s.home))
+                            }
+                        }
+                        None => one_line(&s.home),
+                    })
+                    .collect();
+                (!homes.is_empty()).then(|| {
+                    Line::from(
+                        truncate(
+                            &format!("homes: {}", homes.join(", ")),
+                            detail_area.width.into(),
+                        )
+                        .dim(),
+                    )
+                })
+            });
+            let flagged_line = sources.and_then(|sources| {
+                let flagged_preview: Vec<String> = sources
+                    .iter()
+                    .filter(|s| s.failed.is_none())
+                    .flat_map(|s| s.flagged.iter())
+                    .take(2)
+                    .map(|f| format!("{}: {}", one_line(&f.session_id), one_line(&f.reason)))
+                    .collect();
+                (!flagged_preview.is_empty()).then(|| {
+                    Line::from(
+                        truncate(
+                            &format!("flagged: {}", flagged_preview.join("; ")),
+                            detail_area.width.into(),
+                        )
+                        .yellow(),
+                    )
+                })
+            });
+            if show_counts {
                 let (summary, extra) = if detail_area.width < COMPACT {
                     (
                         format!(
@@ -495,42 +547,19 @@ fn draw_migration(frame: &mut Frame<'_>, welcome: &Welcome, area: Rect) {
                     )
                 };
                 detail.push(Line::from(truncate(&summary, detail_area.width.into())));
-                detail.push(Line::from(truncate(&extra, detail_area.width.into()).dim()));
-                if let Some(sources) = item.result.as_deref().or(item.dry_run.as_deref()) {
-                    let homes: Vec<String> = sources
-                        .iter()
-                        .map(|s| match &s.failed {
-                            Some(err) => {
-                                format!("{} (failed: {})", one_line(&s.home), one_line(err))
-                            }
-                            None => one_line(&s.home),
-                        })
-                        .collect();
-                    if !homes.is_empty() {
-                        detail.push(Line::from(
-                            truncate(
-                                &format!("homes: {}", homes.join(", ")),
-                                detail_area.width.into(),
-                            )
-                            .dim(),
-                        ));
-                    }
-                    let flagged_preview: Vec<String> = sources
-                        .iter()
-                        .flat_map(|s| s.flagged.iter())
-                        .take(2)
-                        .map(|f| format!("{}: {}", one_line(&f.session_id), one_line(&f.reason)))
-                        .collect();
-                    if !flagged_preview.is_empty() {
-                        detail.push(Line::from(
-                            truncate(
-                                &format!("flagged: {}", flagged_preview.join("; ")),
-                                detail_area.width.into(),
-                            )
-                            .yellow(),
-                        ));
-                    }
+                let reserved =
+                    usize::from(homes_line.is_some()) + usize::from(flagged_line.is_some());
+                let show_extra = !failed
+                    || (t.has_extra() && detail.len() + 1 + reserved <= usize::from(detail_rows));
+                if show_extra {
+                    detail.push(Line::from(truncate(&extra, detail_area.width.into()).dim()));
                 }
+            }
+            if let Some(line) = homes_line {
+                detail.push(line);
+            }
+            if let Some(line) = flagged_line {
+                detail.push(line);
             }
             frame.render_widget(Paragraph::new(detail), detail_area);
         }
@@ -542,46 +571,54 @@ fn migration_row_right(item: &HarnessMigration, compact: bool) -> Vec<Span<'stat
         MigrationPhase::Pending => vec!["pending".dim()],
         MigrationPhase::Scanning => vec!["scanning…".fg(ACCENT)],
         MigrationPhase::Migrating => vec!["migrating…".fg(ACCENT)],
-        MigrationPhase::Failed(_) => vec!["failed".red()],
-        MigrationPhase::Ready | MigrationPhase::Done => {
+        MigrationPhase::Failed { .. } => {
             let t = item.totals();
-            let state = if matches!(item.phase, MigrationPhase::Done) {
-                "done ".green()
+            if t.is_empty() {
+                vec!["failed".red()]
             } else {
-                "".into()
-            };
-            if compact {
-                let flag = if t.flagged > 0 {
-                    format!(" {}!", t.flagged).yellow()
-                } else {
-                    "".into()
-                };
-                vec![
-                    state,
-                    format!("{}s {}t {}p", t.sessions, t.new_threads, t.new_projects).into(),
-                    flag,
-                ]
-            } else {
-                let flag = if t.flagged > 0 {
-                    format!("  {} flag", t.flagged).yellow()
-                } else {
-                    "".into()
-                };
-                vec![
-                    state,
-                    format!(
-                        "{}s {}t {}p  +{}  {} dup",
-                        t.sessions,
-                        t.new_threads,
-                        t.new_projects,
-                        t.records_appended,
-                        t.duplicates_collapsed
-                    )
-                    .into(),
-                    flag,
-                ]
+                migration_counts_spans("failed ".red(), t, compact)
             }
         }
+        MigrationPhase::Ready => migration_counts_spans("".into(), item.totals(), compact),
+        MigrationPhase::Done => migration_counts_spans("done ".green(), item.totals(), compact),
+    }
+}
+
+fn migration_counts_spans(
+    state: Span<'static>,
+    t: SourceTotals,
+    compact: bool,
+) -> Vec<Span<'static>> {
+    if compact {
+        let flag = if t.flagged > 0 {
+            format!(" {}!", t.flagged).yellow()
+        } else {
+            "".into()
+        };
+        vec![
+            state,
+            format!("{}s {}t {}p", t.sessions, t.new_threads, t.new_projects).into(),
+            flag,
+        ]
+    } else {
+        let flag = if t.flagged > 0 {
+            format!("  {} flag", t.flagged).yellow()
+        } else {
+            "".into()
+        };
+        vec![
+            state,
+            format!(
+                "{}s {}t {}p  +{}  {} dup",
+                t.sessions,
+                t.new_threads,
+                t.new_projects,
+                t.records_appended,
+                t.duplicates_collapsed
+            )
+            .into(),
+            flag,
+        ]
     }
 }
 

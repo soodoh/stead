@@ -965,7 +965,8 @@ fn step_2_final_report_excludes_unmigrated_and_keeps_errors() {
     assert_shows(&driver, "Migration complete");
     assert_shows(&driver, "Total: 8 sessions · 5 threads · 2 projects");
 
-    // Re-run with only `agy` selected so it fails: error banner must stay and Total must be 0.
+    // Re-run with only `agy` selected so it fails: error banner must stay, Total must be 0,
+    // and unselected `claude` from the earlier run must no longer display `done`.
     driver.key(KeyCode::Char(' ')); // check agy
     driver.key(KeyCode::Char('k')); // pi
     driver.key(KeyCode::Char('k')); // claude
@@ -975,6 +976,321 @@ fn step_2_final_report_excludes_unmigrated_and_keeps_errors() {
     assert_shows(&driver, "Migration finished (1 failed)");
     assert_shows(&driver, "agy: agy boom");
     assert_shows(&driver, "Total: 0 sessions · 0 threads · 0 projects");
+    assert_hides(&driver, "done ");
+    assert_shows(&driver, "8s 5t 2p");
+
+    // Moving to `agy` shows the RPC error without leaking stale dry-run counts.
+    driver.key(KeyCode::Char('j')); // pi
+    driver.key(KeyCode::Char('j')); // agy
+    assert_shows(&driver, "error: agy boom");
+    assert_hides(&driver, "agy: 3 sessions");
+
+    // Clean re-run with only `claude` clears `agy`'s earlier `failed` state back to Ready.
+    driver.key(KeyCode::Char(' ')); // uncheck agy
+    driver.key(KeyCode::Char('k')); // pi
+    driver.key(KeyCode::Char('k')); // claude
+    driver.key(KeyCode::Char(' ')); // check claude
+    driver.key(KeyCode::Char('m'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::MigrationRan { dry_run: false, .. })
+    });
+    assert_shows(&driver, "Migration complete");
+    assert_shows(&driver, "done 8s 5t 2p");
+    assert_hides(&driver, "failed");
+}
+
+#[test]
+fn step_2_source_failed_reports_errors_partial_counts_and_dry_run_failures() {
+    let steady = FakeSteady::new();
+    let claude_partial = Arc::new(Mutex::new(false));
+    let partial_ref = Arc::clone(&claude_partial);
+    steady.respond_with(move |body, _| match body {
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses(),
+        })),
+        RequestBody::MigrationRun {
+            harnesses, dry_run, ..
+        } => {
+            let name = harnesses.first().map(String::as_str).unwrap_or("claude");
+            let report = match name {
+                // Real Steady reports an unreadable home via MigrationSource.failed even on dry-run.
+                "pi" => MigrationReport {
+                    overlay: T3OverlayReport::NotFound,
+                    sources: vec![MigrationSource {
+                        harness: "pi".to_owned(),
+                        home: format!("{HOME}/.pi"),
+                        profile: "pi".to_owned(),
+                        sessions: 0,
+                        new_threads: 0,
+                        new_projects: 0,
+                        records_appended: 0,
+                        duplicates_collapsed: 0,
+                        being_written: 0,
+                        empty: 0,
+                        flagged: Vec::new(),
+                        skipped: Vec::new(),
+                        missing_content: Vec::new(),
+                        failed: Some("permission denied".to_owned()),
+                    }],
+                },
+                // Real Steady reports profile-creation failure on !dry_run via MigrationSource.failed
+                // (after discovery already counted sessions).
+                "agy" if !*dry_run => MigrationReport {
+                    overlay: T3OverlayReport::NotFound,
+                    sources: vec![MigrationSource {
+                        harness: "agy".to_owned(),
+                        home: format!("{HOME}/.gemini/antigravity-cli"),
+                        profile: "agy".to_owned(),
+                        sessions: 3,
+                        new_threads: 0,
+                        new_projects: 0,
+                        records_appended: 0,
+                        duplicates_collapsed: 0,
+                        being_written: 0,
+                        empty: 0,
+                        flagged: Vec::new(),
+                        skipped: Vec::new(),
+                        missing_content: Vec::new(),
+                        failed: Some(
+                            "cannot add the Harness profile `agy`: steady.toml locked".to_owned(),
+                        ),
+                    }],
+                },
+                // Multi-home Harness where one home succeeds and a second home fails.
+                "claude" if !*dry_run && *partial_ref.lock().unwrap() => {
+                    let mut ok = migration_report_for("claude").sources.remove(0);
+                    ok.home = format!("{HOME}/.claude");
+                    MigrationReport {
+                        overlay: T3OverlayReport::NotFound,
+                        sources: vec![
+                            ok,
+                            MigrationSource {
+                                harness: "claude".to_owned(),
+                                home: format!("{HOME}/.claude-work"),
+                                profile: "claude-work".to_owned(),
+                                sessions: 0,
+                                new_threads: 0,
+                                new_projects: 0,
+                                records_appended: 0,
+                                duplicates_collapsed: 0,
+                                being_written: 0,
+                                empty: 0,
+                                flagged: Vec::new(),
+                                skipped: Vec::new(),
+                                missing_content: Vec::new(),
+                                failed: Some("work home unreadable".to_owned()),
+                            },
+                        ],
+                    }
+                }
+                _ => migration_report_for(name),
+            };
+            Some(Outcome::Result(ResponseBody::MigrationRan {
+                dry_run: *dry_run,
+                report,
+            }))
+        }
+        _ => None,
+    });
+
+    let mut driver = start_wizard(&steady);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::HarnessList { .. })
+    });
+    driver.key(KeyCode::Char('2'));
+    for _ in 0..7 {
+        wait_result(&mut driver, |b| {
+            matches!(b, ResponseBody::MigrationRan { dry_run: true, .. })
+        });
+    }
+
+    // Dry-run source.failed marks `pi` as failed (not Ready 0s 0t 0p) and shows error + home.
+    driver.key(KeyCode::Char('j')); // pi
+    assert_shows(&driver, "error: permission denied");
+    assert_shows(
+        &driver,
+        "homes: /home/owner/.pi (failed: permission denied)",
+    );
+
+    // Run `claude` only -> succeeds (`done 8s 5t 2p`), `pi` keeps its dry-run `failed` status.
+    driver.key(KeyCode::Char('j')); // agy
+    driver.key(KeyCode::Char(' ')); // uncheck agy
+    driver.key(KeyCode::Char('m'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::MigrationRan { dry_run: false, .. })
+    });
+    assert_shows(&driver, "Migration complete");
+    assert_shows(&driver, "done 8s 5t 2p");
+    assert_shows(&driver, "failed"); // `pi` preserves its dry-run failure
+    driver.key(KeyCode::Char('k')); // pi
+    assert_shows(&driver, "error: permission denied");
+    driver.key(KeyCode::Char('j')); // agy
+
+    // Re-run with only `agy` selected: `agy` returns MigrationRan with source.failed = Some(...).
+    // `claude` must lose `done`, `agy` must mark the run failed with error banner + homes, and
+    // Total must be 0.
+    driver.key(KeyCode::Char(' ')); // check agy
+    driver.key(KeyCode::Char('k')); // pi
+    driver.key(KeyCode::Char('k')); // claude
+    driver.key(KeyCode::Char(' ')); // uncheck claude
+    driver.key(KeyCode::Char('m'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::MigrationRan { dry_run: false, .. })
+    });
+    assert_shows(&driver, "Migration finished (1 failed)");
+    assert_hides(&driver, "Migration complete");
+    assert_shows(
+        &driver,
+        "agy: cannot add the Harness profile `agy`: steady.toml locked",
+    );
+    assert_shows(&driver, "Total: 0 sessions · 0 threads · 0 projects");
+    assert_hides(&driver, "done ");
+
+    driver.key(KeyCode::Char('j')); // pi
+    driver.key(KeyCode::Char('j')); // agy
+    assert_shows(
+        &driver,
+        "error: cannot add the Harness profile `agy`: steady.toml locked",
+    );
+    assert_shows(
+        &driver,
+        "homes: /home/owner/.gemini/antigravity-cli (failed: cannot add the Harness profile `agy`: steady.toml locked)",
+    );
+
+    // Multi-home partial failure on `claude` renders both the red error line and the healthy
+    // home's counts + both homes, while resetting unchecked `agy` back to Ready.
+    *claude_partial.lock().unwrap() = true;
+    driver.key(KeyCode::Char(' ')); // uncheck agy
+    driver.key(KeyCode::Char('k')); // pi
+    driver.key(KeyCode::Char('k')); // claude
+    driver.key(KeyCode::Char(' ')); // check claude
+    driver.key(KeyCode::Char('m'));
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::MigrationRan { dry_run: false, .. })
+    });
+    assert_shows(&driver, "Migration finished (1 failed)");
+    assert_shows(&driver, "Claude Code: work home unreadable");
+    assert_shows(&driver, "failed 8s 5t 2p");
+    assert_shows(&driver, "Total: 8 sessions · 5 threads · 2 projects");
+    assert_shows(&driver, "error: work home unreadable");
+    assert_shows(
+        &driver,
+        "Claude Code: 8 sessions · 5 threads · 2 projects · 14 appended · 2 dupes",
+    );
+    assert_shows(
+        &driver,
+        "homes: /home/owner/.claude, /home/owner/.claude-work (failed: work home unreadable)",
+    );
+
+    // Selecting both `claude` (partial failure) and `agy` (source.failed) reports 2/2 failed.
+    driver.key(KeyCode::Char('j')); // pi
+    driver.key(KeyCode::Char('j')); // agy
+    assert_hides(&driver, "error: cannot add"); // agy reset back to Ready
+    assert_shows(&driver, "agy: 3 sessions · 2 threads · 1 projects");
+    driver.key(KeyCode::Char(' ')); // check agy
+    driver.key(KeyCode::Char('m'));
+    for _ in 0..2 {
+        wait_result(&mut driver, |b| {
+            matches!(b, ResponseBody::MigrationRan { dry_run: false, .. })
+        });
+    }
+    assert_shows(&driver, "Migration finished (2 failed)");
+    assert_shows(&driver, "Migration finished with 2/2 failed");
+}
+
+#[test]
+fn step_2_partial_dry_run_failure_with_flagged_and_rpc_error_does_not_leak_dry_run() {
+    let steady = FakeSteady::new();
+    steady.respond_with(|body, _| match body {
+        RequestBody::HarnessList => Some(Outcome::Result(ResponseBody::HarnessList {
+            harnesses: harnesses(),
+        })),
+        RequestBody::MigrationRun {
+            harnesses, dry_run, ..
+        } => {
+            let name = harnesses.first().map(String::as_str).unwrap_or("claude");
+            if name == "agy" {
+                if *dry_run {
+                    // Multi-home dry-run partial failure with flagged conversations -> auto-selected.
+                    let ok = migration_report_for("agy").sources.remove(0);
+                    return Some(Outcome::Result(ResponseBody::MigrationRan {
+                        dry_run: true,
+                        report: MigrationReport {
+                            overlay: T3OverlayReport::NotFound,
+                            sources: vec![
+                                ok,
+                                MigrationSource {
+                                    harness: "agy".to_owned(),
+                                    home: format!("{HOME}/.agy-work"),
+                                    profile: "agy-work".to_owned(),
+                                    sessions: 0,
+                                    new_threads: 0,
+                                    new_projects: 0,
+                                    records_appended: 0,
+                                    duplicates_collapsed: 0,
+                                    being_written: 0,
+                                    empty: 0,
+                                    flagged: Vec::new(),
+                                    skipped: Vec::new(),
+                                    missing_content: Vec::new(),
+                                    failed: Some("dry-run work unreadable".to_owned()),
+                                },
+                            ],
+                        },
+                    }));
+                }
+                return Some(Outcome::Error(RequestError::new(
+                    ErrorCode::UnknownHarness,
+                    "real-run rpc failure",
+                )));
+            }
+            Some(Outcome::Result(ResponseBody::MigrationRan {
+                dry_run: *dry_run,
+                report: migration_report_for(name),
+            }))
+        }
+        _ => None,
+    });
+
+    let mut driver = start_wizard(&steady);
+    wait_result(&mut driver, |b| {
+        matches!(b, ResponseBody::HarnessList { .. })
+    });
+    driver.key(KeyCode::Char('2'));
+    for _ in 0..7 {
+        wait_result(&mut driver, |b| {
+            matches!(b, ResponseBody::MigrationRan { dry_run: true, .. })
+        });
+    }
+
+    // Dry-run partial failure on `agy` fits error + summary + homes + flagged in 4 detail rows.
+    driver.key(KeyCode::Char('j')); // pi
+    driver.key(KeyCode::Char('j')); // agy
+    assert_shows(&driver, "failed 3s 2t 1p");
+    assert_shows(&driver, "error: dry-run work unreadable");
+    assert_shows(&driver, "agy: 3 sessions · 2 threads · 1 projects");
+    assert_shows(
+        &driver,
+        "homes: /home/owner/.gemini/antigravity-cli, /home/owner/.agy-work (failed: dry-run work unreadable)",
+    );
+    assert_shows(&driver, "flagged: agy-no-tx: it has no transcript");
+
+    // Uncheck `claude` and run `agy` (auto-selected from its healthy home): real-run RPC error
+    // must NOT fall back to the dry-run failure's counts or home error.
+    driver.key(KeyCode::Char('k')); // pi
+    driver.key(KeyCode::Char('k')); // claude
+    driver.key(KeyCode::Char(' ')); // uncheck claude
+    driver.key(KeyCode::Char('m'));
+    wait_error(&mut driver, ErrorCode::UnknownHarness);
+    driver.key(KeyCode::Char('j')); // pi
+    driver.key(KeyCode::Char('j')); // agy
+    assert_shows(&driver, "Migration finished (1 failed)");
+    assert_shows(&driver, "agy: real-run rpc failure");
+    assert_shows(&driver, "error: real-run rpc failure");
+    assert_shows(&driver, "Total: 0 sessions · 0 threads · 0 projects");
+    assert_hides(&driver, "failed 3s 2t 1p");
+    assert_hides(&driver, "agy: 3 sessions");
+    assert_hides(&driver, "dry-run work unreadable");
 }
 
 #[test]

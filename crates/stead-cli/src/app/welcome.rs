@@ -84,7 +84,7 @@ pub(crate) enum MigrationPhase {
     Ready,
     Migrating,
     Done,
-    Failed(String),
+    Failed { message: String, from_dry_run: bool },
 }
 
 /// State of one Harness in Step 2 (Migration).
@@ -99,12 +99,25 @@ pub(crate) struct HarnessMigration {
 }
 
 impl HarnessMigration {
-    fn sources(&self) -> Option<&[MigrationSource]> {
-        self.result.as_deref().or(self.dry_run.as_deref())
+    pub(crate) fn display_sources(&self) -> Option<&[MigrationSource]> {
+        match self.phase {
+            MigrationPhase::Done
+            | MigrationPhase::Failed {
+                from_dry_run: false,
+                ..
+            } => self.result.as_deref(),
+            MigrationPhase::Failed {
+                from_dry_run: true, ..
+            }
+            | MigrationPhase::Pending
+            | MigrationPhase::Scanning
+            | MigrationPhase::Ready
+            | MigrationPhase::Migrating => self.dry_run.as_deref(),
+        }
     }
 
     pub(crate) fn totals(&self) -> SourceTotals {
-        SourceTotals::of(self.sources().unwrap_or(&[]))
+        SourceTotals::of(self.display_sources().unwrap_or(&[]))
     }
 
     pub(crate) fn has_anything(&self) -> bool {
@@ -120,6 +133,40 @@ impl HarnessMigration {
                     || !source.flagged.is_empty()
                     || !source.missing_content.is_empty())
         })
+    }
+}
+
+fn source_failures(sources: &[MigrationSource]) -> Option<String> {
+    let mut any_failed = false;
+    let mut errors = Vec::new();
+    for source in sources {
+        if let Some(reason) = &source.failed {
+            any_failed = true;
+            let trimmed = reason.trim();
+            if !trimmed.is_empty() && !errors.contains(&trimmed) {
+                errors.push(trimmed);
+            }
+        }
+    }
+    if !errors.is_empty() {
+        Some(errors.join("; "))
+    } else if any_failed {
+        Some("failed".to_owned())
+    } else {
+        None
+    }
+}
+
+fn phase_from_dry_run(dry_run: Option<&[MigrationSource]>) -> MigrationPhase {
+    match dry_run {
+        Some(sources) => match source_failures(sources) {
+            Some(message) => MigrationPhase::Failed {
+                message,
+                from_dry_run: true,
+            },
+            None => MigrationPhase::Ready,
+        },
+        None => MigrationPhase::Pending,
     }
 }
 
@@ -142,6 +189,9 @@ impl SourceTotals {
     fn of(sources: &[MigrationSource]) -> Self {
         let mut totals = Self::default();
         for source in sources {
+            if source.failed.is_some() {
+                continue;
+            }
             totals.sessions += source.sessions;
             totals.new_threads += source.new_threads;
             totals.new_projects += source.new_projects;
@@ -154,6 +204,27 @@ impl SourceTotals {
             totals.missing_content += source.missing_content.len();
         }
         totals
+    }
+
+    pub(crate) fn is_empty(self) -> bool {
+        self.sessions == 0
+            && self.new_threads == 0
+            && self.new_projects == 0
+            && self.records_appended == 0
+            && self.duplicates_collapsed == 0
+            && self.being_written == 0
+            && self.empty == 0
+            && self.flagged == 0
+            && self.skipped == 0
+            && self.missing_content == 0
+    }
+
+    pub(crate) fn has_extra(self) -> bool {
+        self.being_written > 0
+            || self.empty > 0
+            || self.skipped > 0
+            || self.missing_content > 0
+            || self.flagged > 0
     }
 
     pub(crate) fn add(&mut self, other: Self) {
@@ -393,7 +464,7 @@ impl Welcome {
             let sources = if results_only {
                 item.result.as_deref()
             } else {
-                item.sources()
+                item.display_sources()
             };
             total.add(SourceTotals::of(sources.unwrap_or(&[])));
         }
@@ -580,13 +651,11 @@ fn clone_repo_name(raw: &str) -> Option<String> {
     if raw.starts_with(['/', '.', '~']) {
         return None;
     }
-    if let Some((host_part, path)) = split_scp(raw)
-        && !host_part.contains('/')
-    {
+    if let Some((host_part, path)) = split_scp(raw) {
         let host = host_part
             .rsplit_once('@')
             .map_or(host_part, |(_, host)| host);
-        if host.is_empty() || host.starts_with('-') {
+        if host.is_empty() || host.contains('/') || host.starts_with('-') {
             return None;
         }
         return extract_repo_name(path);
@@ -843,9 +912,11 @@ impl App {
         let total = queue.len();
         for (idx, item) in welcome.migrations.iter_mut().enumerate() {
             item.result = None;
-            if queue.contains(&idx) {
-                item.phase = MigrationPhase::Pending;
-            }
+            item.phase = if queue.contains(&idx) {
+                MigrationPhase::Pending
+            } else {
+                phase_from_dry_run(item.dry_run.as_deref())
+            };
         }
         welcome.message = None;
         welcome.migration_mode = MigrationMode::Running {
@@ -1131,20 +1202,47 @@ impl App {
                     if replace_overlay {
                         welcome.t3_overlay = Some(report.overlay.clone());
                     }
-                    let item = &mut welcome.migrations[index];
-                    if dry_run {
-                        item.dry_run = Some(report.sources.clone());
-                        item.selected = item.has_anything();
-                        item.phase = MigrationPhase::Ready;
-                    } else {
-                        item.result = Some(report.sources.clone());
-                        item.phase = MigrationPhase::Done;
+                    let failure = source_failures(&report.sources);
+                    let label = {
+                        let item = &mut welcome.migrations[index];
+                        if dry_run {
+                            item.dry_run = Some(report.sources.clone());
+                            item.selected = item.has_anything();
+                            item.phase = match failure.clone() {
+                                Some(message) => MigrationPhase::Failed {
+                                    message,
+                                    from_dry_run: true,
+                                },
+                                None => MigrationPhase::Ready,
+                            };
+                        } else {
+                            item.result = Some(report.sources.clone());
+                            item.phase = match failure.clone() {
+                                Some(message) => MigrationPhase::Failed {
+                                    message,
+                                    from_dry_run: false,
+                                },
+                                None => MigrationPhase::Done,
+                            };
+                        }
+                        item.label
+                    };
+                    if let Some(err) = failure
+                        && !dry_run
+                    {
+                        if let MigrationMode::Running { failed, .. } = &mut welcome.migration_mode {
+                            *failed += 1;
+                        }
+                        welcome.set_error(format!("{label}: {err}"));
                     }
                 }
                 Outcome::Error(error) => {
                     let label = {
                         let item = &mut welcome.migrations[index];
-                        item.phase = MigrationPhase::Failed(error.message.clone());
+                        item.phase = MigrationPhase::Failed {
+                            message: error.message.clone(),
+                            from_dry_run: dry_run,
+                        };
                         item.label
                     };
                     if error.code == ErrorCode::MigrationStopped {
@@ -1833,7 +1931,7 @@ impl App {
             ));
         }
         if expanded.parent().is_none() {
-            return Err("cannot preview filesystem root `/` — choose a subdirectory".to_owned());
+            return Err("cannot use filesystem root `/` — choose a subdirectory".to_owned());
         }
         Ok(())
     }
@@ -2053,7 +2151,28 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::clone_repo_name;
+    use stead_protocol::migration::MigrationSource;
+
+    use super::{clone_repo_name, source_failures};
+
+    fn source_with_failed(failed: Option<&str>) -> MigrationSource {
+        MigrationSource {
+            harness: "claude".to_owned(),
+            home: "/home/owner/.claude".to_owned(),
+            profile: "claude".to_owned(),
+            sessions: 0,
+            new_threads: 0,
+            new_projects: 0,
+            records_appended: 0,
+            duplicates_collapsed: 0,
+            being_written: 0,
+            empty: 0,
+            flagged: Vec::new(),
+            skipped: Vec::new(),
+            missing_content: Vec::new(),
+            failed: failed.map(str::to_owned),
+        }
+    }
 
     #[test]
     fn clone_repo_name_handles_case_ipv6_and_remote_helpers() {
@@ -2073,6 +2192,35 @@ mod tests {
             clone_repo_name("[::1]:org/repo.GIT").as_deref(),
             Some("repo")
         );
+        assert_eq!(
+            clone_repo_name("user/name@github.com:soodoh/stead.git").as_deref(),
+            Some("stead")
+        );
+        assert_eq!(clone_repo_name("owner/repo:foo"), None);
         assert_eq!(clone_repo_name("ext::/tmp/repo"), None);
+    }
+
+    #[test]
+    fn source_failures_collects_and_deduplicates_reasons() {
+        assert_eq!(source_failures(&[]), None);
+        assert_eq!(source_failures(&[source_with_failed(None)]), None);
+        assert_eq!(
+            source_failures(&[source_with_failed(Some(" permission denied "))]).as_deref(),
+            Some("permission denied")
+        );
+        assert_eq!(
+            source_failures(&[
+                source_with_failed(Some("permission denied")),
+                source_with_failed(None),
+                source_with_failed(Some("permission denied")),
+                source_with_failed(Some("profile failed")),
+            ])
+            .as_deref(),
+            Some("permission denied; profile failed")
+        );
+        assert_eq!(
+            source_failures(&[source_with_failed(Some("   "))]).as_deref(),
+            Some("failed")
+        );
     }
 }
