@@ -137,6 +137,7 @@ jobs:
             crates/stead-daemon/src/notifications/sink.rs
             crates/stead-daemon/src/paths.rs
             crates/stead-daemon/src/profile.rs
+            crates/stead-daemon/src/project_trust.rs
             crates/stead-daemon/src/projects.rs
             crates/stead-daemon/src/projects/git.rs
             crates/stead-daemon/src/projects/roots.rs
@@ -198,6 +199,7 @@ jobs:
             crates/stead-daemon/tests/open_items.rs
             crates/stead-daemon/tests/profiles.rs
             crates/stead-daemon/tests/project_roots.rs
+            crates/stead-daemon/tests/project_trust.rs
             crates/stead-daemon/tests/projects.rs
             crates/stead-daemon/tests/pty_hold.rs
             crates/stead-daemon/tests/quota.rs

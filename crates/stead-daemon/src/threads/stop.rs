@@ -39,9 +39,14 @@ pub fn stop(
         queue::hold(tx, thread_id, now)?;
         forget_interrupted_turn(tx, thread_id)?;
         db_stead_messages::forget(tx, thread_id, &SteadReasonKind::UsageLimitReset)?;
-        if messages::return_unread(tx, thread_id, now)?.is_working_visible() {
+        let cancelled_trust = crate::project_trust::cancel_thread(tx, thread_id, now)?;
+        if messages::return_unread(tx, thread_id, now)?.is_working_visible() && !cancelled_trust {
             messages::interrupt_turn(tx, thread_id, now)?;
         }
+        index::publish(tx, thread_id, profiles, now)?;
+        has_stopped = true;
+    } else if crate::project_trust::cancel_thread(tx, thread_id, now)? {
+        queue::hold(tx, thread_id, now)?;
         index::publish(tx, thread_id, profiles, now)?;
         has_stopped = true;
     } else if mapping.has_background_work() {
@@ -122,6 +127,7 @@ pub(crate) fn prepare_end_all(
     turns::forget(tx, thread_id)?;
     forget_interrupted_turn(tx, thread_id)?;
     db_stead_messages::forget(tx, thread_id, &SteadReasonKind::UsageLimitReset)?;
+    crate::project_trust::cancel_thread(tx, thread_id, now)?;
     messages::end_never_sent(tx, thread_id, now)?;
     outbox::clear(tx, thread_id)?;
     harness_sessions::update_mapping(tx, thread_id, MappingState::stop)

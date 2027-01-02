@@ -152,7 +152,7 @@ pub struct TabLabel {
 }
 
 /// Rows that fold together.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Group {
     /// What the fold is kept under in the client state, which no other group may have.
     pub name: String,
@@ -165,7 +165,7 @@ pub struct Group {
 }
 
 /// One row of a group.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Row {
     /// What it is, which no other row may have. The selection keeps to it as rows come and go.
     pub id: String,
@@ -175,12 +175,39 @@ pub struct Row {
     pub title: String,
     /// What the line has at its right.
     pub right: String,
+    /// What gives way on a line without room for all of it. Without this, `right` is cut at its
+    /// start. With it, `right` is what matters most and stays whole, and the title is cut at its
+    /// start, so that its end, which tells it from others, stays. These follow `right`, and are
+    /// left out, the first of them first, where the title has no room to tell anything.
+    pub after_right: Option<Vec<String>>,
     /// What shows under it while it is selected.
     pub detail: Vec<String>,
     /// Its web address, which its title links to and a key opens.
     pub url: Option<String>,
     /// The keys that act on it, for the bottom line.
     pub hints: Vec<Hint>,
+    /// A line under it that always shows, unlike its detail.
+    pub note: Option<String>,
+    /// A line over it, which can't be selected, such as what the rows from here on are.
+    pub heading: Option<String>,
+    /// Whether it belongs to the row over it: it is set in further, and its group doesn't count
+    /// it.
+    pub nested: bool,
+    /// Whether it is dimmed, as what it says may no longer be so.
+    pub dim: bool,
+}
+
+impl Row {
+    /// Everything for the right side.
+    pub(crate) fn whole_right(&self) -> String {
+        with_after(&self.right, self.after_right.as_deref().unwrap_or_default())
+    }
+}
+
+/// `right` and what [follows it](Row::after_right), with a dot between.
+pub(crate) fn with_after(right: &str, after: &[String]) -> String {
+    let parts = std::iter::once(right).chain(after.iter().map(String::as_str));
+    parts.collect::<Vec<_>>().join(" · ")
 }
 
 /// A key, and what it does.
