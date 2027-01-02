@@ -506,12 +506,7 @@ binary_path = "{}"
         Outcome::Result(ResponseBody::ThreadCreated { thread }) => thread.id,
         other => panic!("expected ThreadCreated, got {other:?}"),
     };
-    let send = client.request(RequestBody::ThreadSend {
-        thread_id: thread_id.clone(),
-        text: "hi".to_owned(),
-        attachments: Vec::new(),
-        follow_up: None,
-    });
+    let send = client.request(RequestBody::thread_send(thread_id.clone(), "hi"));
     assert!(matches!(
         outcome(&client, send),
         Outcome::Result(ResponseBody::ThreadSent { .. })
@@ -654,12 +649,7 @@ exec "{fake}" --scenario "{scenario}" "$@""#,
         Outcome::Result(ResponseBody::ThreadCreated { thread }) => thread.id,
         other => panic!("expected ThreadCreated, got {other:?}"),
     };
-    let send2 = client.request(RequestBody::ThreadSend {
-        thread_id: thread2.clone(),
-        text: "hi again".to_owned(),
-        attachments: Vec::new(),
-        follow_up: None,
-    });
+    let send2 = client.request(RequestBody::thread_send(thread2.clone(), "hi again"));
     assert!(matches!(
         outcome(&client, send2),
         Outcome::Result(ResponseBody::ThreadSent { .. })

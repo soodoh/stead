@@ -39,7 +39,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000088"},"type":"assistant_message_finished","message_id":"msg_0004"}
 {"type":"context_usage","used_tokens":6471}
 {"type":"context_usage","used_tokens":6471,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":6030,"cache_write_tokens":6431,"output_tokens":172,"model":"claude-haiku-5-5","cost":{"nanos":1434500,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":6030,"cache_write_tokens":6431,"output_tokens":172,"model":"claude-haiku-5-5","cost":{"nanos":1434500,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Use SendMessage to tell that same agent to reply with the word: heron. Wait for its reply, then reply with it."}]}
@@ -98,7 +98,7 @@
 {"type":"assistant_text_delta","message_id":"msg_0006","delta":" it does."}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000199"},"type":"assistant_message_finished","message_id":"msg_0006"}
 {"type":"context_usage","used_tokens":6903,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":6,"cache_read_tokens":12940,"cache_write_tokens":290,"output_tokens":299,"model":"claude-haiku-5-5","cost":{"nanos":473150,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":6,"cache_read_tokens":12940,"cache_write_tokens":290,"output_tokens":299,"model":"claude-haiku-5-5","cost":{"nanos":473150,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"ab79833f326671a9a","kind":"subagent","description":"count","started_at":1798082205399}]}}
 {"type":"reasoning_started","reasoning_id":"msg_0008:0"}
@@ -122,5 +122,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0008","delta":"ron"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000244"},"type":"assistant_message_finished","message_id":"msg_0008"}
 {"type":"context_usage","used_tokens":7522,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":6721,"cache_write_tokens":677,"output_tokens":120,"model":"claude-haiku-5-5","cost":{"nanos":212235,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":6721,"cache_write_tokens":677,"output_tokens":120,"model":"claude-haiku-5-5","cost":{"nanos":212235,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

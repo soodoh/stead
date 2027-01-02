@@ -1,4 +1,7 @@
 //! A real Steady in this process, on a scratch `STEAD_HOME`, driven through `stead-client`.
+//!
+//! Put new helpers in a dedicated submodule (`pub mod <name>;`) instead of directly in this file,
+//! so `check:stress` narrows to the test binaries that use them.
 #![allow(dead_code, reason = "each test binary uses only some of these helpers")]
 
 pub mod claude;

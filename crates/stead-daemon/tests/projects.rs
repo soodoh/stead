@@ -1447,12 +1447,7 @@ fn project_delete_requires_confirmation_permanently_deletes_threads_and_keeps_re
         assert_eq!(
             error(
                 &client,
-                RequestBody::ThreadSend {
-                    thread_id: deleted_id.clone(),
-                    text: "Still there?".to_owned(),
-                    follow_up: None,
-                    attachments: Vec::new(),
-                },
+                RequestBody::thread_send(deleted_id.clone(), "Still there?"),
             )
             .code,
             ErrorCode::UnknownThread

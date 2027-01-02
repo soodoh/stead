@@ -63,6 +63,7 @@ pub(super) fn discover(
             }
         };
         for session in sessions {
+            sources[at].report.sessions += 1;
             let key = (sources[at].harness.to_owned(), session.session_id.clone());
             let candidate = Found {
                 source: at,

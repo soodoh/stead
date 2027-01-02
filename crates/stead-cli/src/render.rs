@@ -40,6 +40,7 @@ mod terminal_popup;
 mod thread_options;
 mod tool_calls;
 mod usage;
+mod welcome;
 
 use ratatui::Frame;
 use ratatui::crossterm::cursor::SetCursorStyle;
@@ -557,7 +558,7 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     {
         return Some(Hit::Tip);
     }
-    if view.full_screen.is_some() {
+    if view.full_screen.is_some() || view.welcome.is_some() {
         return None;
     }
     if shell.bar.contains(at) {
@@ -671,9 +672,10 @@ fn over_shell(area: Rect) -> Rect {
 
 /// Draws the whole screen.
 pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
-    match view.full_screen {
-        Some(full) => full_screen::draw(frame, view, full),
-        None => draw_shell(frame, view),
+    match (view.full_screen, view.welcome) {
+        (Some(full), _) => full_screen::draw(frame, view, full),
+        (None, Some(welcome)) => welcome::draw(frame, view, welcome),
+        (None, None) => draw_shell(frame, view),
     }
     if let Some(tip) = view.tip {
         popup::draw_tip(frame, tip);

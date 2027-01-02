@@ -672,15 +672,22 @@ fn prepare_existing_repo(
     })
 }
 
+/// The repository path that `dir` is in, if it is an existing directory inside a git repository.
+pub(crate) fn repo_path(dir: &str) -> Option<String> {
+    prepare_existing_repo(dir, None)
+        .ok()
+        .map(|prepared| prepared.path)
+}
+
 /// The Project of the repository that `dir` is in, which Migration adds if there is none, with
-/// `title`. The inner value is `None` for a directory in no repository. The caller holds off an
-/// upgrade.
+/// `title`. The inner value is `None` for a directory in no repository, and the bool reports
+/// whether this call created the Project. The caller holds off an upgrade.
 pub(crate) fn ensure(
     ctx: &ProjectContext,
     dir: &str,
     title: Option<String>,
     now: Timestamp,
-) -> rusqlite::Result<Option<Project>> {
+) -> rusqlite::Result<Option<(Project, bool)>> {
     let Ok(prepared) = prepare_existing_repo(dir, None) else {
         return Ok(None);
     };
@@ -688,20 +695,27 @@ pub(crate) fn ensure(
         if let Some(project) = db_projects::by_path(tx, &prepared.path)? {
             return Ok((Some(project), false));
         }
-        Ok((insert_project(tx, prepared, title, now)?.ok(), true))
+        match insert_project(tx, prepared, title, now)? {
+            Ok(project) => Ok((Some(project), true)),
+            Err(_) => Ok((None, false)),
+        }
     })?;
     if is_new {
         refresh_live_settings(ctx);
         link_threads(&ctx.database, &ctx.profiles, now, None)?;
     }
-    Ok(project)
+    Ok(project.map(|project| (project, is_new)))
 }
 
-/// The one missing Project that holds the migrated Threads whose directory is gone.
-pub(crate) fn ensure_missing(ctx: &ProjectContext, now: Timestamp) -> rusqlite::Result<Project> {
+/// The one missing Project that holds the migrated Threads whose directory is gone, along with
+/// whether this call created it.
+pub(crate) fn ensure_missing(
+    ctx: &ProjectContext,
+    now: Timestamp,
+) -> rusqlite::Result<(Project, bool)> {
     ctx.database.write(move |tx| {
         if let Some(project) = db_projects::by_path(tx, MISSING_PROJECT_PATH)? {
-            return Ok(project);
+            return Ok((project, false));
         }
         let project = Project {
             id: ProjectId::new(fresh_id(now)?.to_string()),
@@ -712,7 +726,7 @@ pub(crate) fn ensure_missing(ctx: &ProjectContext, now: Timestamp) -> rusqlite::
             remote_url: None,
         };
         db_projects::create(tx, &project, now)?;
-        Ok(project)
+        Ok((project, true))
     })
 }
 

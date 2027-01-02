@@ -9,7 +9,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000010"},"type":"assistant_message_finished","message_id":"msg_0001"}
 {"type":"context_usage","used_tokens":1556}
 {"type":"context_usage","used_tokens":1556,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1193,"cache_write_tokens":357,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":58755,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1193,"cache_write_tokens":357,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":58755,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"session_started","session_id":"00000000-0000-4000-8000-000000000001","harness_version":"2.1.348","capabilities":["streaming","reasoning","interrupt","resume","path_attachments","native_attachments","steer","withdraw_steer","reports_steer_read","approvals","questions","supervised_access","auto_accept_edits_access","auto_access","full_access","plan_mode","set_model","set_effort","set_model_option","compact","rename","fresh_session","stop_subagent","background_subagent","stop_background_work","rewind","fork","suggested_replies"]}
 {"type":"background_work_changed","report":{"type":"reported","entries":[]}}
@@ -22,5 +22,5 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000023"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":1583}
 {"type":"context_usage","used_tokens":1583,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":1549,"cache_write_tokens":26,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":21140,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":1549,"cache_write_tokens":26,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":21140,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

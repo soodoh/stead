@@ -742,12 +742,9 @@ fn messages_that_a_setup_holds_back_can_be_withdrawn_and_stopped() {
     let thread = world.create(&client, new_worktree(None, None));
     let follower = Follower::follow(client, thread.id.clone());
     let first = follower.send("First");
-    let second = follower.client.request(RequestBody::ThreadSend {
-        thread_id: thread.id.clone(),
-        text: "Second".to_owned(),
-        follow_up: None,
-        attachments: Vec::new(),
-    });
+    let second = follower
+        .client
+        .request(RequestBody::thread_send(thread.id.clone(), "Second"));
     let Outcome::Result(ResponseBody::ThreadSent {
         item_id: second,
         queued: true,

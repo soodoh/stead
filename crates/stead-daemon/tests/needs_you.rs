@@ -358,11 +358,8 @@ fn a_request_leaves_needs_you_when_its_turn_is_stopped_or_interrupted_to_send() 
     thread.send("Deploy");
     let (_, item) = watched.wait_for_one();
     assert_eq!(item["kind"], "question");
-    let instead = RequestBody::ThreadInterruptAndSend {
-        thread_id: thread.thread_id.clone(),
-        text: "Do this instead".to_owned(),
-        attachments: Vec::new(),
-    };
+    let instead =
+        RequestBody::thread_interrupt_and_send(thread.thread_id.clone(), "Do this instead");
     assert!(matches!(
         result(&thread.client, instead),
         ResponseBody::ThreadSent { queued: false, .. }

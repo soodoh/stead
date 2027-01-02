@@ -9,7 +9,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000010"},"type":"assistant_message_finished","message_id":"msg_0001"}
 {"type":"context_usage","used_tokens":8}
 {"type":"context_usage","used_tokens":8,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":100,"cache_read_tokens":800,"cache_write_tokens":200,"output_tokens":8,"model":"claude-haiku-5-5","cost":{"nanos":0,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":100,"cache_read_tokens":800,"cache_write_tokens":200,"output_tokens":8,"model":"claude-haiku-5-5","cost":{"nanos":0,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Now reply with the single word: done"}]}
@@ -17,6 +17,6 @@
 {"type":"assistant_text_delta","message_id":"msg_0002","delta":"done"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000023"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":8,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":100,"cache_read_tokens":800,"cache_write_tokens":200,"output_tokens":8,"model":"claude-haiku-5-5","cost":{"nanos":0,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":100,"cache_read_tokens":800,"cache_write_tokens":200,"output_tokens":8,"model":"claude-haiku-5-5","cost":{"nanos":0,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"suggested_reply","text":"Count to three"}

@@ -477,12 +477,7 @@ fn send_without_wait_returns_once_the_message_is_in_the_log() {
     assert_eq!(stdout(&output), "sent\n");
     assert_eq!(
         world.bodies(),
-        [RequestBody::ThreadSend {
-            thread_id: ThreadId::new(THREAD),
-            text: "Go on".to_owned(),
-            follow_up: None,
-            attachments: Vec::new(),
-        }]
+        [RequestBody::thread_send(ThreadId::new(THREAD), "Go on")]
     );
 
     // The flag wins over the variable.
@@ -840,12 +835,7 @@ fn new_supports_project_env_options_workspace_and_send() {
                     branch: None,
                 })),
             },
-            RequestBody::ThreadSend {
-                thread_id: ThreadId::new(THREAD),
-                text: "Go".to_owned(),
-                follow_up: None,
-                attachments: Vec::new(),
-            },
+            RequestBody::thread_send(ThreadId::new(THREAD), "Go"),
         ]
     );
 

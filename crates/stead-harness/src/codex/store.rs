@@ -215,11 +215,40 @@ pub(super) fn is_being_written(home: &Path, session_id: &str) -> bool {
         return false;
     };
     #[cfg(unix)]
-    if let Ok(locks) = fs::read_to_string("/proc/locks") {
-        let inode = std::os::unix::fs::MetadataExt::ino(&metadata);
-        return locks.lines().any(|line| holds(line, inode));
+    if let Some(held) = held_in_locks(std::os::unix::fs::MetadataExt::ino(&metadata), || {
+        fs::read_to_string("/proc/locks")
+    }) {
+        return held;
     }
     metadata.is_file()
+}
+
+/// How many times `/proc/locks` is read before concluding a lock is not held.
+///
+/// Linux exposes `/proc/locks` as a `seq_file` that steps by numeric position across `read()`
+/// calls (one page at a time, 4 KiB on x86_64) without holding a snapshot. Under concurrent
+/// lock churn, releases earlier in the list shift later entries backward and can skip an
+/// actively held lock.
+#[cfg(unix)]
+const LOCK_READ_ATTEMPTS: usize = 5;
+
+/// Checks whether `inode` is exclusively locked in a `/proc/locks` listing, retrying up to
+/// [`LOCK_READ_ATTEMPTS`] times on a miss to ride out transient `seq_file` skips. Returns
+/// `None` if the listing could not be read on the first attempt, so callers without `/proc/locks`
+/// can fall back.
+#[cfg(unix)]
+fn held_in_locks(inode: u64, mut read_locks: impl FnMut() -> io::Result<String>) -> Option<bool> {
+    let mut saw_listing = false;
+    for _ in 0..LOCK_READ_ATTEMPTS {
+        let Ok(locks) = read_locks() else {
+            return saw_listing.then_some(false);
+        };
+        saw_listing = true;
+        if locks.lines().any(|line| holds(line, inode)) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Whether a line of `/proc/locks`, such as `1: FLOCK  ADVISORY  WRITE 812 08:01:42 0 EOF`,
@@ -232,4 +261,66 @@ fn holds(line: &str, inode: u64) -> bool {
         [_, "FLOCK", _, "WRITE", _, file, ..]
             if file.rsplit(':').next().is_some_and(|locked| locked.parse() == Ok(inode))
     )
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    const LOCKED_LINE: &str = "1: FLOCK  ADVISORY  WRITE 812 08:01:42 0 EOF\n";
+    const OTHER_LINE: &str = "2: FLOCK  ADVISORY  WRITE 900 08:01:99 0 EOF\n";
+
+    #[test]
+    fn retries_when_an_earlier_read_misses_the_lock() {
+        let mut reads = 0;
+        let held = held_in_locks(42, || {
+            reads += 1;
+            Ok(match reads {
+                1 => OTHER_LINE.to_owned(),
+                _ => format!("{OTHER_LINE}{LOCKED_LINE}"),
+            })
+        });
+
+        assert_eq!(held, Some(true));
+        assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn returns_false_after_every_attempt_misses() {
+        let mut reads = 0;
+        let held = held_in_locks(42, || {
+            reads += 1;
+            Ok(OTHER_LINE.to_owned())
+        });
+
+        assert_eq!(held, Some(false));
+        assert_eq!(reads, LOCK_READ_ATTEMPTS);
+    }
+
+    #[test]
+    fn returns_none_without_retrying_when_the_listing_cannot_be_read() {
+        let mut reads = 0;
+        let held = held_in_locks(42, || {
+            reads += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+
+        assert_eq!(held, None);
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn returns_false_without_falling_back_when_a_retry_fails() {
+        let mut reads = 0;
+        let held = held_in_locks(42, || {
+            reads += 1;
+            match reads {
+                1 => Ok(OTHER_LINE.to_owned()),
+                _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            }
+        });
+
+        assert_eq!(held, Some(false));
+        assert_eq!(reads, 2);
+    }
 }

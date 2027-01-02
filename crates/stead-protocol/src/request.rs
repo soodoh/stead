@@ -1007,6 +1007,45 @@ pub enum RequestBody {
 }
 
 impl RequestBody {
+    /// A [`RequestBody::ThreadSend`] with every optional field at its serde default.
+    pub fn thread_send(thread_id: ThreadId, text: impl Into<String>) -> Self {
+        Self::thread_send_with_follow_up(thread_id, text, None)
+    }
+
+    /// A [`RequestBody::ThreadSend`] setting `follow_up` and leaving every other optional field
+    /// at its serde default.
+    pub fn thread_send_with_follow_up(
+        thread_id: ThreadId,
+        text: impl Into<String>,
+        follow_up: Option<FollowUp>,
+    ) -> Self {
+        Self::ThreadSend {
+            thread_id,
+            text: text.into(),
+            follow_up,
+            attachments: Vec::new(),
+        }
+    }
+
+    /// A [`RequestBody::ThreadInterruptAndSend`] with every optional field at its serde default.
+    pub fn thread_interrupt_and_send(thread_id: ThreadId, text: impl Into<String>) -> Self {
+        Self::ThreadInterruptAndSend {
+            thread_id,
+            text: text.into(),
+            attachments: Vec::new(),
+        }
+    }
+
+    /// A [`RequestBody::ThreadSetDraft`] with every optional field other than `text` at its serde
+    /// default.
+    pub fn thread_set_draft(thread_id: ThreadId, text: Option<String>) -> Self {
+        Self::ThreadSetDraft {
+            thread_id,
+            text,
+            attachments: None,
+        }
+    }
+
     /// Whether this request changes anything that outlives the connection's own subscriptions,
     /// and so must carry a `client_request_id`.
     pub fn mutates(&self) -> bool {

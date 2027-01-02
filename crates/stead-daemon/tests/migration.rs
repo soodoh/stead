@@ -806,6 +806,38 @@ fn a_dry_run_reports_the_same_and_writes_nothing() {
 }
 
 #[test]
+fn reports_session_and_new_project_counts_in_dry_and_real_runs() {
+    let world = World::new();
+    let repo_a = world.repo("alpha");
+    let repo_b = world.repo("beta");
+    let missing = world.root.join("gone");
+    world.claude(FIRST, &repo_a, &turn("one", 0, "One", "Hi."));
+    // Second session in the same repo must not double-count the Project.
+    world.claude(SECOND, &repo_a, &turn("two", 10, "Two", "Hi."));
+    world.claude(THIRD, &repo_b, &turn("three", 20, "Three", "Hi."));
+    world.claude(FOURTH, &missing, &turn("four", 30, "Four", "Hi."));
+    let steady = world.start();
+
+    let dry = steady.run(&["claude"], false, true);
+    let dry_claude = source(&dry, "claude");
+    assert_eq!(dry_claude.sessions, 4);
+    assert_eq!(dry_claude.new_threads, 4);
+    assert_eq!(dry_claude.new_projects, 3); // alpha, beta, Migrated (missing)
+    assert_eq!(steady.projects(), []);
+
+    let real = steady.run(&["claude"], false, false);
+    assert_eq!(dry, real);
+    assert_eq!(steady.projects().len(), 3);
+
+    // Re-running finds the same 4 sessions, with 0 new Threads and 0 new Projects.
+    let again = steady.run(&["claude"], false, true);
+    let again_claude = source(&again, "claude");
+    assert_eq!(again_claude.sessions, 4);
+    assert_eq!(again_claude.new_threads, 0);
+    assert_eq!(again_claude.new_projects, 0);
+}
+
+#[test]
 fn nothing_more_is_added_once_steady_has_run_a_turn() {
     let world = World::new();
     let claude = FakeClaude::install(&world.home, &turns(&["From Stead."]));
