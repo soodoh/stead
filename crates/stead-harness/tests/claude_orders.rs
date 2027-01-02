@@ -615,6 +615,8 @@ enum StepExpectation {
 struct Violation {
     step_index: Option<usize>,
     message: String,
+    /// Where the adapter or driver panicked, when [`catch_panic`] made this violation.
+    panic_site: Option<String>,
 }
 
 impl Violation {
@@ -622,6 +624,7 @@ impl Violation {
         Self {
             step_index,
             message: message.into(),
+            panic_site: None,
         }
     }
 }
@@ -4110,7 +4113,9 @@ fn format_repro(cfg: InitConfig, steps: &[Step], violation: &Violation, fn_name:
             "Failed at step #{idx}: {}",
             steps.get(idx).map_or_else(String::new, |&s| fmt_step(s))
         );
-    } else if !violation.message.starts_with(PANIC_PREFIX) {
+    } else if let Some(site) = &violation.panic_site {
+        let _ = writeln!(out, "Panicked at {site}");
+    } else {
         let _ = writeln!(out, "Failed during drain / idle verification");
     }
     let _ = writeln!(out, "\nPasteable regression test:");
@@ -5147,7 +5152,10 @@ fn generate_seeded_case(rng: &mut Rng, max_steps: usize) -> (InitConfig, Vec<Ste
         start_ready,
     };
 
-    let mut sim = OrderDriver::new(cfg);
+    let Ok(mut sim) = catch_panic(|| OrderDriver::new(cfg)) else {
+        // The caller's replay panics at startup again.
+        return (cfg, Vec::new());
+    };
     let mut steps = Vec::with_capacity(max_steps);
     let mut next_msg_slot: u8 = 0;
 
@@ -5344,10 +5352,10 @@ fn generate_seeded_case(rng: &mut Rng, max_steps: usize) -> (InitConfig, Vec<Ste
         }
         steps.push(chosen);
         // Advance `sim` to keep generator choices aligned with the evolving wire state; if an
-        // invariant fails or the adapter panics here, stop extending and let the caller replay,
-        // minimize, and report the failure.
-        let applied = catch_violation(|| sim.apply_step(chosen, Some(steps.len() - 1)).err());
-        if applied.is_some() {
+        // invariant fails or the adapter panics here, stop extending and let the caller's replay
+        // of `steps` report it.
+        let applied = catch_panic(|| sim.apply_step(chosen, Some(steps.len() - 1)));
+        if !matches!(applied, Ok(Ok(_))) {
             break;
         }
     }
@@ -5415,7 +5423,6 @@ const SWEEP_SHARDS: usize = 4;
 /// Failing histories minimized per violation group, shortest first. Minimizing every failure of a
 /// common defect would outlast nextest's limit.
 const SWEEP_MINIMIZED_PER_GROUP: usize = 5;
-const PANIC_PREFIX: &str = "panic: ";
 
 /// Failing histories whose violations read the same apart from their values.
 #[derive(Default)]
@@ -5436,30 +5443,41 @@ impl FailureGroup {
 }
 
 thread_local! {
-    /// Set while [`catch_violation`] runs, for the sweep's panic hook.
+    /// Set while [`catch_panic`] runs, for the sweep's panic hook.
     static CATCHING: Cell<bool> = const { Cell::new(false) };
+    /// Where the hook saw the panic that [`catch_panic`] is catching.
+    static PANIC_SITE: Cell<Option<String>> = const { Cell::new(None) };
 }
 
-/// Returns a panic as a violation, so that the sweep keeps going and can minimize it.
-fn catch_violation(run: impl FnOnce() -> Option<Violation>) -> Option<Violation> {
+/// Returns a panic as a violation, so that a sweep keeps going and can minimize it.
+fn catch_panic<T>(run: impl FnOnce() -> T) -> Result<T, Violation> {
     let was_catching = CATCHING.replace(true);
     let result = catch_unwind(AssertUnwindSafe(run));
     CATCHING.set(was_catching);
-    result.unwrap_or_else(|payload| {
+    result.map_err(|payload| {
         let message = payload
             .downcast_ref::<String>()
             .map(String::as_str)
             .or_else(|| payload.downcast_ref::<&str>().copied())
             .unwrap_or("unknown payload");
-        Some(Violation::new(None, format!("{PANIC_PREFIX}{message}")))
+        Violation {
+            panic_site: PANIC_SITE.take(),
+            ..Violation::new(None, format!("panic: {message}"))
+        }
     })
 }
 
-/// The first line of a violation's message without bracketed values or words holding digits.
-fn violation_group(message: &str) -> String {
+/// The violation that `run` returns or panics with.
+fn catch_violation(run: impl FnOnce() -> Option<Violation>) -> Option<Violation> {
+    catch_panic(run).unwrap_or_else(Some)
+}
+
+/// The first line of a violation's message, without bracketed values and with words holding digits
+/// masked, then where it panicked.
+fn violation_group(violation: &Violation) -> String {
     let mut depth = 0_usize;
     let mut kept = String::new();
-    for c in message.lines().next().unwrap_or_default().chars() {
+    for c in violation.message.lines().next().unwrap_or_default().chars() {
         match c {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth = depth.saturating_sub(1),
@@ -5467,7 +5485,7 @@ fn violation_group(message: &str) -> String {
             _ => {}
         }
     }
-    let words: Vec<&str> = kept
+    let mut words: Vec<&str> = kept
         .split_whitespace()
         .map(|word| {
             if word.contains(|c: char| c.is_ascii_digit()) {
@@ -5477,6 +5495,9 @@ fn violation_group(message: &str) -> String {
             }
         })
         .collect();
+    if let Some(site) = &violation.panic_site {
+        words.extend(["at", site.as_str()]);
+    }
     words.join(" ")
 }
 
@@ -5488,7 +5509,7 @@ fn sweep_shard(seed: u64, count: usize) -> BTreeMap<String, FailureGroup> {
         let (cfg, steps) = generate_seeded_case(&mut rng, len);
         if let Some(violation) = catch_violation(|| run_history(cfg, &steps, false).err()) {
             groups
-                .entry(violation_group(&violation.message))
+                .entry(violation_group(&violation))
                 .or_default()
                 .add(FailureGroup {
                     count: 1,
@@ -5508,7 +5529,7 @@ fn shortest_repro(name: &str, group: &FailureGroup) -> String {
             let cfg = *cfg;
             let same_group = |candidate: &[Step]| {
                 catch_violation(|| reproduces_failure(cfg, candidate, false))
-                    .filter(|violation| violation_group(&violation.message) == name)
+                    .filter(|violation| violation_group(violation) == name)
             };
             let (steps, violation) = if same_group(steps).is_some() {
                 minimize_by(steps, same_group)
@@ -5545,7 +5566,9 @@ fn sweep_seeded_orders() {
     // A panic in `ClaudeAdapter` can hit thousands of histories. The report names it once.
     let print_panic = take_hook();
     set_hook(Box::new(move |info| {
-        if !CATCHING.get() {
+        if CATCHING.get() {
+            PANIC_SITE.set(info.location().map(ToString::to_string));
+        } else {
             print_panic(info);
         }
     }));
