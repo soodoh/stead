@@ -202,6 +202,8 @@ enum SupervisorEvent {
     RetryHolderLoss(Box<HolderLoss>),
     /// Removing an exited Terminal failed and must be retried until storage works again.
     RetryRemoval(Box<PendingRemoval>),
+    /// A holder that no Terminal uses didn't stop, and must be tried again until it ends.
+    RetryHolderStop(Box<PendingRetry<Holder>>),
     /// Steady is shutting down.
     Stop,
 }
@@ -724,12 +726,14 @@ impl<T> PendingRetry<T> {
 fn next_retry_wait(
     losses: &BTreeMap<TerminalId, PendingRetry<HolderLoss>>,
     removals: &BTreeMap<TerminalId, PendingRetry<PendingRemoval>>,
+    stops: &BTreeMap<HolderId, PendingRetry<Holder>>,
     now: Instant,
 ) -> Option<Duration> {
     losses
         .values()
         .map(|entry| entry.next_attempt)
         .chain(removals.values().map(|entry| entry.next_attempt))
+        .chain(stops.values().map(|entry| entry.next_attempt))
         .map(|due| due.saturating_duration_since(now))
         .min()
 }
@@ -869,6 +873,37 @@ fn retry_due_removals(
     }
 }
 
+/// Tries again to end the holders that are due, each on its own cleanup thread.
+fn retry_due_stops(
+    inner: &Arc<Inner>,
+    cleanups: &mut Vec<JoinHandle<()>>,
+    pending: &mut BTreeMap<HolderId, PendingRetry<Holder>>,
+) {
+    if inner.stopping.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = Instant::now();
+    let due_ids: Vec<HolderId> = pending
+        .iter()
+        .filter(|(_, entry)| entry.next_attempt <= now)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for holder_id in due_ids {
+        let Some(mut retry) = pending.remove(&holder_id) else {
+            continue;
+        };
+        spawn_cleanup(inner, cleanups, move |inner| {
+            if let Some(holder) = end_unused_holder(inner, retry.item) {
+                retry.item = holder;
+                retry.schedule_next(Instant::now());
+                let _ = inner
+                    .events
+                    .send(SupervisorEvent::RetryHolderStop(Box::new(retry)));
+            }
+        });
+    }
+}
+
 fn finish_removed_holder(inner: &Inner, removal: PendingRemoval) {
     let PendingRemoval {
         holder_id,
@@ -906,11 +941,18 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
     let mut cleanups: Vec<JoinHandle<()>> = Vec::new();
     let mut pending_losses: BTreeMap<TerminalId, PendingRetry<HolderLoss>> = BTreeMap::new();
     let mut pending_removals: BTreeMap<TerminalId, PendingRetry<PendingRemoval>> = BTreeMap::new();
+    let mut pending_stops: BTreeMap<HolderId, PendingRetry<Holder>> = BTreeMap::new();
     spawn_cleanup(&inner, &mut cleanups, move |inner| {
         end_holders(inner, abandoned);
     });
     loop {
-        let event = match next_retry_wait(&pending_losses, &pending_removals, Instant::now()) {
+        let wait = next_retry_wait(
+            &pending_losses,
+            &pending_removals,
+            &pending_stops,
+            Instant::now(),
+        );
+        let event = match wait {
             Some(wait) => match inbox.recv_timeout(wait) {
                 Ok(event) => Some(event),
                 Err(RecvTimeoutError::Timeout) => None,
@@ -967,11 +1009,15 @@ fn run_supervisor(inner: Arc<Inner>, inbox: Receiver<SupervisorEvent>, abandoned
                     PendingRetry::new(*removal, Instant::now()),
                 );
             }
+            Some(SupervisorEvent::RetryHolderStop(retry)) => {
+                pending_stops.insert(retry.item.id.clone(), *retry);
+            }
             Some(SupervisorEvent::Stop) => break,
             None => {}
         }
         retry_due_losses(&inner, &mut pending_losses);
         retry_due_removals(&inner, &mut cleanups, &mut pending_removals);
+        retry_due_stops(&inner, &mut cleanups, &mut pending_stops);
     }
     for cleanup in cleanups {
         let _ = cleanup.join();
@@ -1024,37 +1070,49 @@ fn clean_up_deleted(inner: &Inner, terminal_id: &TerminalId) {
     }
 }
 
-/// Ends holders that no Terminal uses, and forgets those that ended.
+/// Ends holders that no Terminal uses, and forgets those that ended. The supervisor tries the
+/// others again.
 fn end_holders(inner: &Inner, holders: impl IntoIterator<Item = Holder>) {
     for holder in holders {
-        let Some(_cleaning) = inner.begin_holder_cleanup(holder.id.clone()) else {
-            continue;
-        };
-        let holder = match inner
-            .context
-            .database
-            .read(|connection| holders::get(connection, &holder.id))
-        {
-            Ok(Some(fresh)) => fresh,
-            Ok(None) => continue,
-            Err(error) => {
-                tracing::warn!(holder_id = %holder.id, %error, "cannot check unused Terminal holder");
-                holder
-            }
-        };
-        // During M2, this leaves an incompatible one running. A Steady that can speak to it ends it.
-        if let Err(error) = stop_pty_holder(&holder) {
-            tracing::warn!(holder_id = %holder.id, %error, "cannot stop an unused Terminal holder");
-            continue;
-        }
-        let deleted = inner
-            .context
-            .database
-            .write(move |tx| holders::delete(tx, &holder.id));
-        if let Err(error) = deleted {
-            tracing::warn!(%error, "cannot forget an ended Terminal holder");
+        if let Some(holder) = end_unused_holder(inner, holder) {
+            let retry = PendingRetry::new(holder, Instant::now());
+            let _ = inner
+                .events
+                .send(SupervisorEvent::RetryHolderStop(Box::new(retry)));
         }
     }
+}
+
+/// Ends a holder that no Terminal uses, and forgets it. Returns it if it's to be tried again.
+fn end_unused_holder(inner: &Inner, holder: Holder) -> Option<Holder> {
+    // Whoever else is ending it sees to it.
+    let _cleaning = inner.begin_holder_cleanup(holder.id.clone())?;
+    let holder = match inner
+        .context
+        .database
+        .read(|connection| holders::get(connection, &holder.id))
+    {
+        Ok(Some(fresh)) => fresh,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(holder_id = %holder.id, %error, "cannot check unused Terminal holder");
+            holder
+        }
+    };
+    if let Err(error) = stop_pty_holder(&holder) {
+        tracing::warn!(holder_id = %holder.id, %error, "cannot stop an unused Terminal holder");
+        // During M2, this leaves an incompatible one running. A Steady that can speak to it ends
+        // it.
+        return (!matches!(error, ClientError::Rejected { .. })).then_some(holder);
+    }
+    let deleted = inner
+        .context
+        .database
+        .write(move |tx| holders::delete(tx, &holder.id));
+    if let Err(error) = deleted {
+        tracing::warn!(%error, "cannot forget an ended Terminal holder");
+    }
+    None
 }
 
 fn recover_one_terminal(

@@ -1847,7 +1847,8 @@ fn end_holder(
                 remove_holder_files(paths);
                 return Ok(());
             }
-            Err(ClientError::Io(_) | ClientError::UnexpectedEof) => {}
+            // A busy holder may be slow to answer.
+            Err(ClientError::Io(_) | ClientError::UnexpectedEof | ClientError::TimedOut) => {}
             Err(error) => return Err(error),
         }
         if Instant::now() >= deadline {
@@ -1957,7 +1958,34 @@ pub(super) fn terminal_environment(
 mod tests {
     use super::*;
     use crate::database::{Database, MIGRATIONS};
+    use std::os::unix::net::UnixListener;
     use stead_protocol::project::ProjectId;
+
+    #[test]
+    fn a_holder_that_is_slow_to_answer_is_tried_again() {
+        // Short, because a socket's path must be.
+        let id = random::uuid().unwrap().to_string();
+        let dir = std::env::temp_dir().join(format!("stead-slow-{}", &id[..8]));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = HolderPaths {
+            socket: dir.join("h.sock"),
+            spool: dir.join("h.spool"),
+        };
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let socket = paths.socket.clone();
+        let holder = thread::spawn(move || {
+            // It takes the first connection and never answers, and has ended by the second.
+            let silent = listener.accept().unwrap();
+            let last = listener.accept().unwrap();
+            fs::remove_file(socket).unwrap();
+            drop((listener, silent, last));
+        });
+
+        stop_pty_holder_socket(&paths, None).unwrap();
+
+        holder.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn publish_ephemeral_if_present_never_resurrects_deleted_record() {
