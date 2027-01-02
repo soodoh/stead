@@ -66,6 +66,8 @@ pub(super) struct Migrator<'a> {
     planned: HashMap<Place, HashSet<String>>,
     /// The Project of each directory looked at, if it is in one.
     projects: HashMap<String, Option<Project>>,
+    /// Project paths already counted as new during a dry run.
+    planned_projects: HashSet<String>,
     dry_run: bool,
     now: Timestamp,
 }
@@ -126,6 +128,7 @@ impl<'a> Migrator<'a> {
             new_threads: HashSet::new(),
             planned: HashMap::new(),
             projects: HashMap::new(),
+            planned_projects: HashSet::new(),
             dry_run,
             now,
         }
@@ -525,19 +528,27 @@ impl<'a> Migrator<'a> {
             return Ok(None);
         }
         let thread_id = ThreadId::new(fresh_id(self.now)?.to_string());
-        if !self.dry_run {
+        let created_project = if !self.dry_run {
             if !self.add_profile(key)? {
                 self.postponed.insert(key.clone());
                 return Ok(None);
             }
             let t3 = t3.map(|t3| self.t3_thread(t3).clone());
-            if !self.write_thread(key, &thread_id, t3, fork, batch)? {
-                return Ok(None);
+            match self.write_thread(key, &thread_id, t3, fork, batch)? {
+                Some(created_project) => created_project,
+                None => return Ok(None),
             }
         } else {
             self.plan(&(thread_id.clone(), 0), &batch.entries);
+            let session = self.session(key).clone();
+            let t3 = t3.map(|t3| self.t3_thread(t3).clone());
+            self.would_create_project(t3.as_ref(), &session)?
+        };
+        let report = &mut self.source(key).report;
+        report.new_threads += 1;
+        if created_project {
+            report.new_projects += 1;
         }
-        self.source(key).report.new_threads += 1;
         self.new_threads.insert(thread_id.clone());
         self.attach(key, &thread_id, 0);
         Ok(Some(thread_id))
@@ -552,7 +563,8 @@ impl<'a> Migrator<'a> {
         self.attached.insert(key.clone(), attached);
     }
 
-    /// Writes a new Thread, unless its session is in one by now.
+    /// Writes a new Thread, unless its session is in one by now. Returns whether a new Project was
+    /// created for it.
     fn write_thread(
         &mut self,
         key: &SessionKey,
@@ -560,7 +572,7 @@ impl<'a> Migrator<'a> {
         t3: Option<T3Thread>,
         fork: Option<ForkPoint>,
         batch: Batch,
-    ) -> rusqlite::Result<bool> {
+    ) -> rusqlite::Result<Option<bool>> {
         let session = self.session(key).clone();
         let workspace = self.workspace(t3.as_ref(), &session)?;
         let source = self.source(key);
@@ -585,7 +597,7 @@ impl<'a> Migrator<'a> {
             at: Some(fork.at.clone()),
         });
         let (key, now) = (key.clone(), self.now);
-        self.ctx.database.write(move |tx| {
+        let written = self.ctx.database.write(move |tx| {
             if db_migration::is_known(tx, &key)? {
                 return Ok(false);
             }
@@ -627,7 +639,8 @@ impl<'a> Migrator<'a> {
             mark_all_seen(tx, &thread.id)?;
             index::publish(tx, &thread.id, &profiles, now)?;
             Ok(true)
-        })
+        })?;
+        Ok(written.then_some(workspace.created_project))
     }
 
     /// Adds a session to the end of a Thread as its current one.

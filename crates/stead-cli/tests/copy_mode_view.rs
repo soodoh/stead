@@ -513,6 +513,13 @@ fn what_copy_mode_hides_is_not_marked_as_read() {
 #[test]
 fn a_copy_reaches_the_outer_terminal_as_osc_52() {
     let scratch = Scratch::new("copy-mode");
+    let state_dir = scratch.home().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(
+        state_dir.join("client-state.json"),
+        r#"{"welcome_done":true}"#,
+    )
+    .unwrap();
     let steady = FakeSteady::listen(scratch.socket(), build::current());
     let _steady = a_steady_at("$ make\r\nall good\r\n$ ", steady);
     let mut command = Command::new(env!("CARGO_BIN_EXE_stead"));

@@ -31,6 +31,12 @@ const KEYBOARD: [&str; 2] = ["\u{1b}[>1u", "\u{1b}[<1u"];
 
 /// The real `stead`, with no arguments, in the end-to-end `STEAD_HOME` directory.
 fn stead(e2e: &E2e) -> Command {
+    let state_dir = e2e.home().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let state_path = state_dir.join("client-state.json");
+    if !state_path.exists() {
+        fs::write(state_path, r#"{"welcome_done":true}"#).unwrap();
+    }
     let mut command = e2e.stead();
     command.current_dir(e2e.home());
     command
@@ -216,6 +222,13 @@ fn a_shell_in_a_tab_goes_on_with_the_same_screen_though_steady_is_killed() {
     // Whatever the shell of the user running the tests.
     e2e.steady_settings("[terminal]\nshell = \"/bin/sh\"\n");
     let repository = add_project(&e2e);
+    let state_dir = e2e.home().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::write(
+        state_dir.join("client-state.json"),
+        r#"{"welcome_done":true}"#,
+    )
+    .unwrap();
     let mut command = e2e.stead();
     command.current_dir(&repository);
     let mut pty = Pty::spawn(command, true);
