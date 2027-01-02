@@ -95,7 +95,7 @@ pub(super) struct PendingWorkspaceSwitch {
 
 /// A `project_add` or `project_clone` started from the New thread picker.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum PendingProjectOp {
+pub(super) enum PendingProjectOp {
     Add { path: String },
     Clone { source: String },
 }
@@ -107,6 +107,32 @@ impl PendingProjectOp {
             Self::Clone { source } => format!("Cloning {}…", one_line(source)),
         }
     }
+
+    fn matches(&self, body: &RequestBody) -> bool {
+        matches!(
+            (self, body),
+            (Self::Add { .. }, RequestBody::ProjectAdd { .. })
+                | (Self::Clone { .. }, RequestBody::ProjectClone { .. })
+        )
+    }
+
+    fn into_request(self) -> RequestBody {
+        match self {
+            Self::Add { path } => RequestBody::ProjectAdd { path, title: None },
+            Self::Clone { source } => RequestBody::ProjectClone {
+                source,
+                destination: None,
+                title: None,
+            },
+        }
+    }
+
+    fn done_verb(&self) -> &'static str {
+        match self {
+            Self::Add { .. } => "Added",
+            Self::Clone { .. } => "Cloned",
+        }
+    }
 }
 
 /// Whether the open New thread picker is waiting for a queued or in-flight Project request.
@@ -116,19 +142,61 @@ enum PickerWait {
     InFlight(RequestId),
 }
 
+/// Synchronized request and banner state for the All Projects New thread picker.
+#[derive(Debug, Default)]
+struct NewThreadPickerState {
+    queued_op: Option<PendingProjectOp>,
+    pending_ops: BTreeMap<RequestId, PendingProjectOp>,
+    wait: Option<PickerWait>,
+    error: Option<String>,
+}
+
+impl NewThreadPickerState {
+    fn begin(&mut self, op: PendingProjectOp) -> Option<RequestBody> {
+        if self.wait.is_some() {
+            return None;
+        }
+        self.error = None;
+        self.wait = Some(PickerWait::Queued);
+        let body = op.clone().into_request();
+        self.queued_op = Some(op);
+        Some(body)
+    }
+
+    fn requested(&mut self, id: RequestId, body: &RequestBody) {
+        if self.queued_op.as_ref().is_some_and(|op| op.matches(body)) {
+            let op = self.queued_op.take().expect("checked Some");
+            self.pending_ops.insert(id, op);
+            if self.wait == Some(PickerWait::Queued) {
+                self.wait = Some(PickerWait::InFlight(id));
+            }
+        }
+    }
+
+    fn status(&self) -> Option<(String, bool)> {
+        if let Some(wait) = self.wait {
+            let op = match wait {
+                PickerWait::Queued => self.queued_op.as_ref(),
+                PickerWait::InFlight(id) => self.pending_ops.get(&id),
+            };
+            return op.map(|op| (op.waiting_label(), false));
+        }
+        self.error.as_deref().map(|error| (one_line(error), true))
+    }
+
+    fn detach(&mut self) {
+        self.wait = None;
+        self.error = None;
+    }
+}
+
 /// State owned by the New thread empty-state chips, picker, and workspace/model pickers.
 #[derive(Debug, Default)]
 pub(crate) struct NewThreadState {
     /// Hook registered by #132's New thread picker when `A-n` runs in All Projects.
     picker_hook: Option<fn(&mut App) -> Vec<Effect>>,
-    /// Project add/clone queued by the New thread picker before `App::requested` records its id.
-    queued_project_op: Option<PendingProjectOp>,
-    /// In-flight `project_add` / `project_clone` requests started from the New thread picker.
-    pending_project_ops: BTreeMap<RequestId, PendingProjectOp>,
-    /// Waiting request currently attached to the open New thread picker, if any.
-    picker_wait: Option<PickerWait>,
-    /// Last refusal or failure message shown inside the open New thread picker.
-    picker_error: Option<String>,
+    /// Request and status state owned by the All Projects New thread picker.
+    picker: NewThreadPickerState,
     /// The chip highlighted when `Focus::Conversation` is active on an empty Draft.
     selected_chip: NewThreadChip,
     /// Chosen workspace strategy per newly created empty Draft.
@@ -239,22 +307,12 @@ impl ViewState<'_> {
 
     /// Whether the open New thread picker is waiting on a `project_add` or `project_clone`.
     pub(crate) fn is_new_thread_picker_waiting(&self) -> bool {
-        self.new_thread.picker_wait.is_some()
+        self.new_thread.picker.wait.is_some()
     }
 
     /// Status banner text for the New thread picker (`(text, is_warning)`).
     pub(crate) fn new_thread_picker_status(&self) -> Option<(String, bool)> {
-        if let Some(wait) = self.new_thread.picker_wait {
-            let op = match wait {
-                PickerWait::Queued => self.new_thread.queued_project_op.as_ref(),
-                PickerWait::InFlight(id) => self.new_thread.pending_project_ops.get(&id),
-            };
-            return op.map(|op| (op.waiting_label(), false));
-        }
-        self.new_thread
-            .picker_error
-            .as_deref()
-            .map(|error| (one_line(error), true))
+        self.new_thread.picker.status()
     }
 
     /// Visible choices for the workspace chip picker.
@@ -404,51 +462,25 @@ impl App {
         self.await_new_thread(path)
     }
 
-    /// Sends `project_add` for an unadded folder picked in the New thread picker and waits inside
-    /// the picker for the answer.
-    pub(super) fn start_project_add(&mut self, path: String) -> Vec<Effect> {
-        if self.new_thread.picker_wait.is_some() {
+    /// Sends `project_add` or `project_clone` from the New thread picker and waits inside the
+    /// picker for the answer.
+    pub(super) fn start_project_op(&mut self, op: PendingProjectOp) -> Vec<Effect> {
+        let Some(body) = self.new_thread.picker.begin(op) else {
             return Vec::new();
-        }
-        self.new_thread.picker_error = None;
-        self.new_thread.picker_wait = Some(PickerWait::Queued);
-        self.new_thread.queued_project_op = Some(PendingProjectOp::Add { path: path.clone() });
+        };
         self.changed = true;
-        vec![Effect::Request(RequestBody::ProjectAdd {
-            path,
-            title: None,
-        })]
-    }
-
-    /// Sends `project_clone` for a git URL or `owner/repo` picked in the New thread picker and
-    /// waits inside the picker for the answer.
-    pub(super) fn start_project_clone(&mut self, source: String) -> Vec<Effect> {
-        if self.new_thread.picker_wait.is_some() {
-            return Vec::new();
-        }
-        self.new_thread.picker_error = None;
-        self.new_thread.picker_wait = Some(PickerWait::Queued);
-        self.new_thread.queued_project_op = Some(PendingProjectOp::Clone {
-            source: source.clone(),
-        });
-        self.changed = true;
-        vec![Effect::Request(RequestBody::ProjectClone {
-            source,
-            destination: None,
-            title: None,
-        })]
+        vec![Effect::Request(body)]
     }
 
     /// Clears the last refusal/failure message shown in the New thread picker.
     pub(super) fn clear_new_thread_picker_error(&mut self) {
-        self.new_thread.picker_error = None;
+        self.new_thread.picker.error = None;
     }
 
     /// Detaches any waiting request from the closed New thread picker while letting in-flight
     /// requests keep running in the background.
     pub(super) fn detach_new_thread_picker(&mut self) {
-        self.new_thread.picker_wait = None;
-        self.new_thread.picker_error = None;
+        self.new_thread.picker.detach();
     }
 
     /// Focuses the setup chips on the current chip, or moves forward/backward once focused.
@@ -650,37 +682,8 @@ impl App {
                     );
                 }
             }
-            RequestBody::ProjectAdd { .. }
-                if matches!(
-                    self.new_thread.queued_project_op,
-                    Some(PendingProjectOp::Add { .. })
-                ) =>
-            {
-                let op = self
-                    .new_thread
-                    .queued_project_op
-                    .take()
-                    .expect("checked Some");
-                self.new_thread.pending_project_ops.insert(id, op);
-                if self.new_thread.picker_wait == Some(PickerWait::Queued) {
-                    self.new_thread.picker_wait = Some(PickerWait::InFlight(id));
-                }
-            }
-            RequestBody::ProjectClone { .. }
-                if matches!(
-                    self.new_thread.queued_project_op,
-                    Some(PendingProjectOp::Clone { .. })
-                ) =>
-            {
-                let op = self
-                    .new_thread
-                    .queued_project_op
-                    .take()
-                    .expect("checked Some");
-                self.new_thread.pending_project_ops.insert(id, op);
-                if self.new_thread.picker_wait == Some(PickerWait::Queued) {
-                    self.new_thread.picker_wait = Some(PickerWait::InFlight(id));
-                }
+            RequestBody::ProjectAdd { .. } | RequestBody::ProjectClone { .. } => {
+                self.new_thread.picker.requested(id, body);
             }
             _ => {}
         }
@@ -693,8 +696,8 @@ impl App {
         request_id: RequestId,
         outcome: Outcome,
     ) -> Option<Vec<Effect>> {
-        let op = self.new_thread.pending_project_ops.remove(&request_id)?;
-        let is_attached = self.new_thread.picker_wait == Some(PickerWait::InFlight(request_id))
+        let op = self.new_thread.picker.pending_ops.remove(&request_id)?;
+        let is_attached = self.new_thread.picker.wait == Some(PickerWait::InFlight(request_id))
             && matches!(
                 self.popup,
                 Some(Popup::Picker {
@@ -703,7 +706,7 @@ impl App {
                 })
             );
         if is_attached {
-            self.new_thread.picker_wait = None;
+            self.new_thread.picker.wait = None;
         }
         match outcome {
             Outcome::Result(
@@ -726,16 +729,12 @@ impl App {
                     });
                     return Some(self.await_new_thread(project_path));
                 }
-                let verb = match op {
-                    PendingProjectOp::Add { .. } => "Added",
-                    PendingProjectOp::Clone { .. } => "Cloned",
-                };
-                self.inform(format!("{verb} Project {label}"));
+                self.inform(format!("{} Project {label}", op.done_verb()));
                 Some(Vec::new())
             }
             Outcome::Error(error) => {
                 if is_attached {
-                    self.new_thread.picker_error = Some(error.message);
+                    self.new_thread.picker.error = Some(error.message);
                     self.changed = true;
                 } else {
                     self.fail(error.message);

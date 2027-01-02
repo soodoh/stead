@@ -942,33 +942,29 @@ fn filter_bar(view: &ViewState<'_>, query: &str, width: u16) -> FilterBar {
     }
 }
 
+fn styled_status_line(text: String, is_warning: bool) -> Line<'static> {
+    let line = Line::from(format!(" {text}"));
+    if is_warning {
+        line.yellow()
+    } else {
+        line.dim()
+    }
+}
+
 fn picker_status_lines(view: &ViewState<'_>, kind: PickerKind, width: u16) -> Vec<Line<'static>> {
+    let room = usize::from(width).saturating_sub(2).max(1);
     match kind {
         PickerKind::Models => model_status(view)
             .map(|(status, is_warning)| {
-                let text = truncate(&status, usize::from(width).saturating_sub(2));
-                let line = Line::from(format!(" {text}"));
-                vec![if is_warning {
-                    line.yellow()
-                } else {
-                    line.dim()
-                }]
+                vec![styled_status_line(truncate(&status, room), is_warning)]
             })
             .unwrap_or_default(),
         PickerKind::NewThread => view
             .new_thread_picker_status()
             .map(|(status, is_warning)| {
-                let room = usize::from(width).saturating_sub(2).max(1);
                 wrap(&status, room)
                     .into_iter()
-                    .map(|row| {
-                        let line = Line::from(format!(" {row}"));
-                        if is_warning {
-                            line.yellow()
-                        } else {
-                            line.dim()
-                        }
-                    })
+                    .map(|row| styled_status_line(row, is_warning))
                     .collect()
             })
             .unwrap_or_default(),
@@ -1238,26 +1234,12 @@ fn row(
         return project_row(view, id, is_selected, width);
     }
     if let Choice::NewThreadDirectory(path) = choice {
-        let mark_span = mark(is_selected);
         let label = format!("Add {}", one_line(&crate::app::dir_label(path)));
-        let label_room = usize::from(width).saturating_sub(mark_span.width()) / 2;
-        let left = truncate(&label, label_room.max(4));
-        let right_room = usize::from(width).saturating_sub(mark_span.width() + left.width() + 2);
-        let right = truncate_start(&one_line(path), right_room);
-        let right = Span::raw(format!(" {right} ")).dim();
-        let line = spread(vec![mark_span, left.into()], vec![right], width);
-        return if is_selected { line.reversed() } else { line };
+        return new_thread_action_row(&label, path, is_selected, width, 4, true);
     }
     if let Choice::NewThreadClone { source, repo_name } = choice {
-        let mark_span = mark(is_selected);
         let label = format!("Clone {}", one_line(repo_name));
-        let label_room = usize::from(width).saturating_sub(mark_span.width()) / 2;
-        let left = truncate(&label, label_room.max(6));
-        let right_room = usize::from(width).saturating_sub(mark_span.width() + left.width() + 2);
-        let right = truncate(&one_line(source), right_room);
-        let right = Span::raw(format!(" {right} ")).dim();
-        let line = spread(vec![mark_span, left.into()], vec![right], width);
-        return if is_selected { line.reversed() } else { line };
+        return new_thread_action_row(&label, source, is_selected, width, 6, false);
     }
     let (name, right) = match choice {
         Choice::Thread(id) => {
@@ -1397,6 +1379,29 @@ fn row(
         vec![right],
         width,
     );
+    if is_selected { line.reversed() } else { line }
+}
+
+fn new_thread_action_row(
+    label: &str,
+    detail: &str,
+    is_selected: bool,
+    width: u16,
+    min_label: usize,
+    from_start: bool,
+) -> Line<'static> {
+    let mark_span = mark(is_selected);
+    let label_room = usize::from(width).saturating_sub(mark_span.width()) / 2;
+    let left = truncate(label, label_room.max(min_label));
+    let right_room = usize::from(width).saturating_sub(mark_span.width() + left.width() + 2);
+    let detail = one_line(detail);
+    let right = if from_start {
+        truncate_start(&detail, right_room)
+    } else {
+        truncate(&detail, right_room)
+    };
+    let right = Span::raw(format!(" {right} ")).dim();
+    let line = spread(vec![mark_span, left.into()], vec![right], width);
     if is_selected { line.reversed() } else { line }
 }
 

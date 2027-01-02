@@ -14,7 +14,7 @@ use stead_protocol::thread::WorkspaceStrategy;
 use stead_protocol::thread_log::{Origin, ThreadId};
 
 use super::index::Index;
-use super::new_thread::{WorkspaceChoice, WorkspaceInputKind};
+use super::new_thread::{PendingProjectOp, WorkspaceChoice, WorkspaceInputKind};
 use super::open_thread::Sought;
 use super::outline::Move;
 use super::pages::{self, route::PageRoute};
@@ -885,8 +885,16 @@ impl App {
     /// closes it first.
     pub(super) fn popup_action(&mut self, action: Action) -> Vec<Effect> {
         match action {
-            Action::SelectNext => self.move_in_popup(1),
-            Action::SelectPrevious => self.move_in_popup(-1),
+            Action::SelectNext => {
+                if !self.view().is_new_thread_picker_waiting() {
+                    self.move_in_popup(1);
+                }
+            }
+            Action::SelectPrevious => {
+                if !self.view().is_new_thread_picker_waiting() {
+                    self.move_in_popup(-1);
+                }
+            }
             Action::Open => return self.choose_selected(),
             Action::Close if matches!(self.popup, Some(Popup::ThreadOptions(_))) => {
                 self.leave_thread_options();
@@ -1317,10 +1325,11 @@ impl App {
         {
             return Vec::new();
         }
-        match choice {
-            Choice::NewThreadDirectory(path) => return self.start_project_add(path),
-            Choice::NewThreadClone { source, .. } => return self.start_project_clone(source),
-            _ => {}
+        if let Choice::NewThreadDirectory(path) = choice {
+            return self.start_project_op(PendingProjectOp::Add { path });
+        }
+        if let Choice::NewThreadClone { source, .. } = choice {
+            return self.start_project_op(PendingProjectOp::Clone { source });
         }
         self.close_popup();
         match choice {

@@ -1,4 +1,4 @@
-//! Pure ordering and fuzzy ranking for the Project and New thread pickers.
+//! Pure ordering, fuzzy ranking, and clone-source parsing for the Project and New thread pickers.
 
 use crate::app::index::trim_trailing_slash;
 use crate::text::one_line;
@@ -152,21 +152,23 @@ pub fn new_thread_rows(
     path_of: impl Fn(&str) -> Option<String>,
     query: &str,
 ) -> Vec<NewThreadRow> {
-    let raw_trimmed = query.trim();
-    let trimmed = one_line(raw_trimmed);
-    let trimmed = trimmed.trim();
-    let mut rows: Vec<NewThreadRow> = picker_rows(projects, trimmed)
+    // Keep the untrimmed-of-control-chars query so path/URL validation rejects raw control bytes
+    // instead of letting `one_line` strip or substitute them.
+    let raw = query.trim();
+    let display_query = one_line(raw);
+    let display_query = display_query.trim();
+    let mut rows: Vec<NewThreadRow> = picker_rows(projects, display_query)
         .into_iter()
         .filter_map(|row| match row {
             PickerRow::AllProjects => None,
             PickerRow::Project(entry) => Some(NewThreadRow::Project(entry)),
         })
         .collect();
-    if raw_trimmed.is_empty() {
+    if raw.is_empty() {
         return rows;
     }
-    if raw_trimmed.starts_with('/') {
-        if let Some(path) = normalize_directory_query(raw_trimmed) {
+    if raw.starts_with('/') {
+        if let Some(path) = normalize_directory_query(raw) {
             let existing = projects.iter().find(|entry| {
                 path_of(&entry.id).is_some_and(|existing| trim_trailing_slash(&existing) == path)
             });
@@ -183,9 +185,9 @@ pub fn new_thread_rows(
         }
         return rows;
     }
-    if let Some(repo_name) = clone_repo_name(raw_trimmed) {
+    if let Some(repo_name) = clone_repo_name(raw) {
         rows.push(NewThreadRow::Clone {
-            source: raw_trimmed.to_owned(),
+            source: raw.to_owned(),
             repo_name,
         });
     }
