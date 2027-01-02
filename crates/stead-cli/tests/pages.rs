@@ -326,6 +326,7 @@ fn a_steady_that_does_not_know_view_activity_is_no_trouble_to_the_user() {
     let steady = an_older_steady();
     let mut driver = open(&steady, PageRoute::page(Page::Usage));
     let before = driver.screen();
+    // bare-response-wait: the response to `view_activity` is the one awaited.
     driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
     assert_eq!(driver.screen(), before);
 }

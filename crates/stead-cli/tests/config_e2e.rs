@@ -307,6 +307,7 @@ fn secret_cli_manages_steady_secret_store_end_to_end() {
 /// Feeds the driver what Steady answers until the screen has `text`.
 fn wait_until_shown(driver: &mut AppDriver<SteadTui>, text: &str) {
     while !driver.screen().contains(text) {
+        // bare-response-wait: the loop looks at the screen again.
         driver.wait_for(|event| matches!(event, ClientEvent::Response { .. }));
     }
 }
