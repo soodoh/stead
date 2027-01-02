@@ -131,6 +131,8 @@ interface StrippedSource {
 	withStrings: string;
 	/** Comments and string literal contents replaced with spaces. */
 	withoutStrings: string;
+	/** Exact source slices of all string, raw string, and char literals in order. */
+	literals: string[];
 }
 
 function blankRange(chars: string[], from: number, to: number): void {
@@ -147,6 +149,7 @@ function blankRange(chars: string[], from: number, to: number): void {
 function stripRustComments(source: string): StrippedSource {
 	const withStrings = source.split("");
 	const withoutStrings = source.split("");
+	const literals: string[] = [];
 	const blankBoth = (from: number, to: number) => {
 		blankRange(withStrings, from, to);
 		blankRange(withoutStrings, from, to);
@@ -206,13 +209,16 @@ function stripRustComments(source: string): StrippedSource {
 				const close = `"${"#".repeat(hashes)}`;
 				const end = source.indexOf(close, j);
 				const bodyEnd = end === -1 ? len : end;
+				const litEnd = end === -1 ? len : end + close.length;
+				literals.push(source.slice(i, litEnd));
 				blankStringContents(bodyStart, bodyEnd);
-				i = end === -1 ? len : end + close.length;
+				i = litEnd;
 				continue;
 			}
 		}
 		// Regular string literal
 		if (ch === '"') {
+			const start = i;
 			const bodyStart = i + 1;
 			i = bodyStart;
 			while (i < len) {
@@ -225,6 +231,7 @@ function stripRustComments(source: string): StrippedSource {
 			}
 			blankStringContents(bodyStart, i);
 			if (i < len) i++;
+			literals.push(source.slice(start, i));
 			continue;
 		}
 		// Char or byte literal, without confusing lifetime ticks like `'a`.
@@ -241,11 +248,13 @@ function stripRustComments(source: string): StrippedSource {
 				}
 				if (source[j] === "'") {
 					blankStringContents(i + 1, j);
+					literals.push(source.slice(i, j + 1));
 					i = j + 1;
 					continue;
 				}
 			} else if (next !== undefined && next !== "\n" && source[i + 2] === "'") {
 				blankStringContents(i + 1, i + 2);
+				literals.push(source.slice(i, i + 3));
 				i += 3;
 				continue;
 			}
@@ -256,6 +265,7 @@ function stripRustComments(source: string): StrippedSource {
 	return {
 		withStrings: withStrings.join(""),
 		withoutStrings: withoutStrings.join(""),
+		literals,
 	};
 }
 
@@ -289,6 +299,11 @@ function resolveModTarget(
 	return null;
 }
 
+function sliceModAttrs(match: RegExpMatchArray, withStrings: string): string {
+	if (match.index === undefined) return "";
+	return withStrings.slice(match.index, match.index + (match[1] ?? "").length);
+}
+
 function extractPathAttr(
 	match: RegExpMatchArray,
 	withStrings: string,
@@ -300,10 +315,7 @@ function extractPathAttr(
 	) {
 		return undefined;
 	}
-	const attrsWithStrings = withStrings.slice(
-		match.index,
-		match.index + attrsWithoutStrings.length,
-	);
+	const attrsWithStrings = sliceModAttrs(match, withStrings);
 	return /#\[path\s*=\s*"([^"]*)"\]/.exec(attrsWithStrings)?.[1];
 }
 
@@ -722,15 +734,173 @@ function narrowedNamesEqual(a: NarrowedNames, b: NarrowedNames): boolean {
 	);
 }
 
+const PLAIN_MOD_DECL = /^(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;$/;
+
+interface PlainModGap {
+	list: Array<{ key: string; name: string }>;
+	counts: Map<string, { count: number; name: string }>;
+}
+
+const newPlainModGap = (): PlainModGap => ({ list: [], counts: new Map() });
+
+function splitHubLines(stripped: StrippedSource): {
+	nonModLines: string[];
+	plainModGaps: PlainModGap[];
+} {
+	const nonModLines: string[] = [];
+	const plainModGaps: PlainModGap[] = [newPlainModGap()];
+	const { withStrings, withoutStrings } = stripped;
+	let depth = 0;
+	let start = 0;
+	while (start <= withStrings.length) {
+		const nl = withStrings.indexOf("\n", start);
+		const end = nl === -1 ? withStrings.length : nl;
+		const lineWith = withStrings.slice(start, end).trim();
+		const lineWithout = withoutStrings.slice(start, end).trim();
+		if (lineWith !== "") {
+			const plainMatch = depth === 0 ? PLAIN_MOD_DECL.exec(lineWithout) : null;
+			if (plainMatch?.[1]) {
+				const key = lineWithout.replace(/\s+/g, " ");
+				const gap = plainModGaps[plainModGaps.length - 1];
+				if (gap) {
+					gap.list.push({ key, name: plainMatch[1] });
+					const prev = gap.counts.get(key);
+					gap.counts.set(key, {
+						count: (prev?.count ?? 0) + 1,
+						name: plainMatch[1],
+					});
+				}
+			} else {
+				nonModLines.push(lineWith);
+				plainModGaps.push(newPlainModGap());
+			}
+		}
+		for (let i = start; i < end; i++) {
+			const ch = withoutStrings[i];
+			if (ch === "{" || ch === "(" || ch === "[") depth++;
+			else if (ch === "}" || ch === ")" || ch === "]") {
+				depth = Math.max(0, depth - 1);
+			}
+		}
+		if (nl === -1) break;
+		start = nl + 1;
+	}
+	return { nonModLines, plainModGaps };
+}
+
+function modAttrsByName(stripped: StrippedSource): Map<string, string[]> {
+	const attrs = new Map<string, string[]>();
+	for (const match of stripped.withoutStrings.matchAll(MOD_DECL)) {
+		const modName = match[2];
+		if (!modName || match.index === undefined) continue;
+		const rawAttrs = sliceModAttrs(match, stripped.withStrings)
+			.replace(/\s+/g, " ")
+			.trim();
+		const list = attrs.get(modName) ?? [];
+		list.push(rawAttrs);
+		attrs.set(modName, list);
+	}
+	for (const list of attrs.values()) list.sort();
+	return attrs;
+}
+
+function stringArraysEqual(a: string[], b: string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+/**
+ * If a `mod.rs` edit only adds and/or removes unattributed top-level plain `mod name;` lines
+ * (ignoring comments and blank lines, while comparing string literals intact and rejecting
+ * attribute shifts onto or off any `mod` declaration), returns the affected module names;
+ * otherwise returns `null` so callers fall back to selecting all hub importers.
+ */
+function changedPlainModDecls(
+	baseStripped: StrippedSource,
+	headStripped: StrippedSource,
+): Set<string> | null {
+	if (
+		MACRO_EXPORT_OR_INNER_USE.test(baseStripped.withoutStrings) ||
+		MACRO_EXPORT_OR_INNER_USE.test(headStripped.withoutStrings) ||
+		!stringArraysEqual(baseStripped.literals, headStripped.literals)
+	) {
+		return null;
+	}
+	const base = splitHubLines(baseStripped);
+	const head = splitHubLines(headStripped);
+	if (!stringArraysEqual(base.nonModLines, head.nonModLines)) return null;
+
+	const changedMods = new Set<string>();
+	for (let i = 0; i < base.plainModGaps.length; i++) {
+		const baseGap = base.plainModGaps[i];
+		const headGap = head.plainModGaps[i];
+		if (!baseGap || !headGap) return null;
+		const unchangedKeys = new Set<string>();
+		const allKeys = new Set([
+			...baseGap.counts.keys(),
+			...headGap.counts.keys(),
+		]);
+		for (const key of allKeys) {
+			const baseEntry = baseGap.counts.get(key);
+			const headEntry = headGap.counts.get(key);
+			if ((baseEntry?.count ?? 0) === (headEntry?.count ?? 0)) {
+				unchangedKeys.add(key);
+				continue;
+			}
+			const modName = baseEntry?.name ?? headEntry?.name;
+			if (!modName) return null;
+			changedMods.add(modName);
+		}
+		const baseOrder = baseGap.list
+			.filter((entry) => unchangedKeys.has(entry.key))
+			.map((entry) => entry.key);
+		const headOrder = headGap.list
+			.filter((entry) => unchangedKeys.has(entry.key))
+			.map((entry) => entry.key);
+		if (!stringArraysEqual(baseOrder, headOrder)) return null;
+	}
+	if (changedMods.size === 0) return null;
+
+	const baseAttrs = modAttrsByName(baseStripped);
+	const headAttrs = modAttrsByName(headStripped);
+	for (const modName of changedMods) {
+		if (
+			(baseAttrs.get(modName) ?? []).some((a) => a !== "") ||
+			(headAttrs.get(modName) ?? []).some((a) => a !== "")
+		) {
+			return null;
+		}
+	}
+	const allModNames = new Set([...baseAttrs.keys(), ...headAttrs.keys()]);
+	for (const modName of allModNames) {
+		if (changedMods.has(modName)) continue;
+		if (
+			!stringArraysEqual(
+				baseAttrs.get(modName) ?? [],
+				headAttrs.get(modName) ?? [],
+			)
+		) {
+			return null;
+		}
+	}
+	return changedMods;
+}
+
 /**
  * The binaries to stress-run for the `changed` files. `sources` holds the text of the test
  * sources, to trace `mod` and `#[path]` declarations transitively across crates and narrow
- * shared hub submodule edits to binaries that reference them.
+ * shared hub submodule edits to binaries that reference them. `baseSources` optionally holds the
+ * base-commit contents of changed `mod.rs` files so edits that only add or remove plain `mod`
+ * declarations can be narrowed instead of selecting every hub importer.
  */
 export function selectTestBinaries(
 	binaries: TestBinary[],
 	sources: Map<string, string>,
 	changed: string[],
+	baseSources?: Map<string, string>,
 ): TestBinary[] {
 	const changedSet = new Set(changed);
 	const binaryRoots = new Set(binaries.map((b) => b.root));
@@ -812,11 +982,96 @@ export function selectTestBinaries(
 		if (!worklist.includes(file)) worklist.push(file);
 	};
 
+	const applyNarrowedHub = (
+		hubFile: string,
+		state: NarrowedEffect,
+		prev: NarrowedEffect | undefined,
+		fallbackExportsMacro: boolean,
+	): void => {
+		const analyzed = analyzeHub(
+			hubFile,
+			state,
+			getStripped,
+			getMods,
+			collectSubtree,
+		);
+		if (!analyzed) {
+			effects.set(hubFile, { all: true, exportsMacro: fallbackExportsMacro });
+			enqueue(hubFile);
+			return;
+		}
+		const grew = prev === undefined || !narrowedNamesEqual(prev, analyzed);
+		state.modExports = analyzed.modExports;
+		state.valueExports = analyzed.valueExports;
+		state.globMods = analyzed.globMods;
+		effects.set(hubFile, state);
+		if (grew) enqueue(hubFile);
+	};
+
+	const newNarrowedEffect = (
+		directMods: Set<string> = new Set(),
+	): NarrowedEffect => ({
+		all: false,
+		directMods,
+		narrowedMods: new Map(),
+		modExports: new Set(),
+		valueExports: new Set(),
+		globMods: new Set(),
+	});
+
+	const directModsExportMacro = (
+		hubFile: string,
+		baseStripped: StrippedSource,
+		directMods: Set<string>,
+	): boolean => {
+		const decls = [
+			...getMods(hubFile),
+			...parseModDecls(hubFile, baseStripped, true, hasKnownFile),
+		];
+		const roots = new Set<string>();
+		for (const decl of decls) {
+			if (decl.target && directMods.has(decl.name)) roots.add(decl.target);
+		}
+		for (const root of roots) {
+			for (const subFile of collectSubtree(root, hubFile)) {
+				const subStripped = getStripped(subFile);
+				if (
+					subStripped !== null &&
+					MACRO_EXPORT_OR_INNER_USE.test(subStripped.withoutStrings)
+				) {
+					return true;
+				}
+			}
+		}
+		return false;
+	};
+
 	for (const file of changedSet) {
 		const stripped = getStripped(file);
 		const exportsMacro =
 			stripped !== null &&
 			MACRO_EXPORT_OR_INNER_USE.test(stripped.withoutStrings);
+		const baseText = file.endsWith("/mod.rs")
+			? baseSources?.get(file)
+			: undefined;
+		if (stripped !== null && baseText !== undefined) {
+			const baseStripped = stripRustComments(baseText);
+			const directMods = changedPlainModDecls(baseStripped, stripped);
+			if (directMods !== null) {
+				if (directModsExportMacro(file, baseStripped, directMods)) {
+					effects.set(file, { all: true, exportsMacro: true });
+					enqueue(file);
+					continue;
+				}
+				applyNarrowedHub(
+					file,
+					newNarrowedEffect(directMods),
+					undefined,
+					exportsMacro,
+				);
+				continue;
+			}
+		}
 		effects.set(file, { all: true, exportsMacro });
 		enqueue(file);
 	}
@@ -844,7 +1099,7 @@ export function selectTestBinaries(
 
 			const canNarrow =
 				parent.endsWith("/mod.rs") &&
-				!changedSet.has(parent) &&
+				(!changedSet.has(parent) || (prev !== undefined && !prev.all)) &&
 				sources.has(parent) &&
 				!childExportsMacro;
 			if (!canNarrow) {
@@ -860,14 +1115,7 @@ export function selectTestBinaries(
 			}
 
 			if (prev?.all) continue;
-			const state: NarrowedEffect = prev ?? {
-				all: false,
-				directMods: new Set(),
-				narrowedMods: new Map(),
-				modExports: new Set(),
-				valueExports: new Set(),
-				globMods: new Set(),
-			};
+			const state: NarrowedEffect = prev ?? newNarrowedEffect();
 			let stateChanged = prev === undefined;
 
 			if (childEffect.all) {
@@ -890,27 +1138,7 @@ export function selectTestBinaries(
 			}
 
 			if (!stateChanged) continue;
-			const analyzed = analyzeHub(
-				parent,
-				state,
-				getStripped,
-				getMods,
-				collectSubtree,
-			);
-			if (!analyzed) {
-				effects.set(parent, {
-					all: true,
-					exportsMacro: hasInnerMacroUse(parent),
-				});
-				enqueue(parent);
-				continue;
-			}
-			const grew = prev === undefined || !narrowedNamesEqual(prev, analyzed);
-			state.modExports = analyzed.modExports;
-			state.valueExports = analyzed.valueExports;
-			state.globMods = analyzed.globMods;
-			effects.set(parent, state);
-			if (grew) enqueue(parent);
+			applyNarrowedHub(parent, state, prev, hasInnerMacroUse(parent));
 		}
 	}
 
@@ -1176,13 +1404,15 @@ async function run(...command: string[]): Promise<void> {
 	if (exitCode !== 0) process.exit(exitCode || 1);
 }
 
-/** The files matching `pathspec` that differ from the base, untracked ones included. */
-function changedSources(pathspec: string): string[] {
-	if (process.env.STRESS_ALL) {
-		return captureLines("git", "ls-files", "--", pathspec);
-	}
+function stressBase(): string | null {
+	if (process.env.STRESS_ALL) return null;
 	const mergeBase = Bun.spawnSync(["git", "merge-base", "HEAD", "origin/main"]);
 	const base = process.env.STRESS_BASE || mergeBase.stdout.toString().trim();
+	return base || null;
+}
+
+/** The files matching `pathspec` that differ from `base`, untracked ones included. */
+function changedSources(pathspec: string, base: string | null): string[] {
 	if (!base) return captureLines("git", "ls-files", "--", pathspec);
 	return [
 		// --no-renames lists a moved file's old path too, which may have been shared.
@@ -1203,6 +1433,25 @@ function changedSources(pathspec: string): string[] {
 			pathspec,
 		),
 	];
+}
+
+/** Loads base-commit contents for changed `mod.rs` files, omitting any absent at `base`. */
+export function loadBaseModSources(
+	base: string | null,
+	changed: string[],
+	cwd?: string,
+): Map<string, string> {
+	const baseSources = new Map<string, string>();
+	if (!base) return baseSources;
+	for (const file of new Set(changed)) {
+		if (!file.endsWith("/mod.rs")) continue;
+		const { success, stdout } = Bun.spawnSync(
+			["git", "show", `${base}:${file}`],
+			{ cwd, stderr: "ignore" },
+		);
+		if (success) baseSources.set(file, stdout.toString());
+	}
+	return baseSources;
 }
 
 /** The workspace's targets, as the test binaries and the targets that hold unit tests. */
@@ -1292,8 +1541,9 @@ export function loadTestSources(
 
 /** The binaries and unit tests that the changes since the base call for. */
 function changedTests(): { binaries: TestBinary[]; unitTests: UnitTests[] } {
-	const changedTestFiles = changedSources(TEST_SOURCES);
-	const changedUnitFiles = changedSources(SRC_SOURCES);
+	const base = stressBase();
+	const changedTestFiles = changedSources(TEST_SOURCES, base);
+	const changedUnitFiles = changedSources(SRC_SOURCES, base);
 	if (changedTestFiles.length === 0 && changedUnitFiles.length === 0) {
 		return { binaries: [], unitTests: [] };
 	}
@@ -1309,11 +1559,17 @@ function changedTests(): { binaries: TestBinary[]; unitTests: UnitTests[] } {
 			TEST_SOURCES,
 		),
 	);
+	const baseSources = loadBaseModSources(base, changedTestFiles);
 	const osPaths = parseOsPaths(
 		readFileSync(".github/workflows/ci.yml", "utf8"),
 	);
 	return {
-		binaries: selectTestBinaries(targets.tests, sources, changedTestFiles),
+		binaries: selectTestBinaries(
+			targets.tests,
+			sources,
+			changedTestFiles,
+			baseSources,
+		),
 		unitTests: selectUnitTests(targets.sources, osPaths, changedUnitFiles),
 	};
 }
