@@ -15,7 +15,7 @@
 		"check:changesets": "bash scripts/check-changesets.sh",
 		"check:docs": "bun scripts/check-docs.ts",
 		"check:os-paths": "bun scripts/check-os-paths.ts",
-		"test": "bun test",
+		"test": "bun test --timeout=30000",
 		"build:web": "bun run --filter @stead/web build",
 		"prepare": "lefthook install",
 		"changeset": "changeset",

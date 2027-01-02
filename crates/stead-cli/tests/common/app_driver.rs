@@ -294,8 +294,13 @@ impl<A: HeadlessApp> AppDriver<A> {
     /// Feeds the app a client state event its Steady didn't send, for states that are
     /// awkward to bring about.
     pub fn client_event(&mut self, event: ClientEvent) {
+        self.environment_event(EnvironmentName::Local, event);
+    }
+
+    /// Feeds the app a client state event attributed to `environment`.
+    pub fn environment_event(&mut self, environment: EnvironmentName, event: ClientEvent) {
         self.handle(AppInput::Environment(EnvironmentEvent {
-            environment: EnvironmentName::Local,
+            environment,
             event,
         }));
     }

@@ -72,16 +72,21 @@ fn run_hold(args: &[String]) -> ExitCode {
     }
     // SAFETY: `main` has not spawned any threads before dispatching `steady hold`.
     match unsafe { hold::run(args) } {
-        Ok(started) => match serde_json::to_string(&started) {
-            Ok(line) => {
-                println!("{line}");
-                ExitCode::SUCCESS
+        Ok(started) => {
+            if let Some(warning) = &started.warning {
+                let _ = writeln!(io::stderr(), "steady hold: warning: {warning}");
             }
-            Err(error) => {
-                eprintln!("steady hold: cannot format startup metadata: {error}");
-                ExitCode::FAILURE
+            match serde_json::to_string(&started) {
+                Ok(line) => {
+                    println!("{line}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("steady hold: cannot format startup metadata: {error}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Err(error) => {
             eprintln!("steady hold: {error}");
             ExitCode::from(error.exit_code())
