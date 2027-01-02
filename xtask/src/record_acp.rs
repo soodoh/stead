@@ -441,7 +441,7 @@ pub(crate) fn replace_init_version(transcript: &str) -> String {
         .lines()
         .map(|line| {
             if line.starts_with("{\"stdin\":") && line.contains("\"method\":\"initialize\"") {
-                line.replacen(needle, "\"version\":\"$VERSION\"", 1)
+                line.replace(needle, "\"version\":\"$VERSION\"")
             } else {
                 line.to_owned()
             }
@@ -694,6 +694,18 @@ mod tests {
                 r#""agentInfo":{{"name":"pi-acp","version":"{ver}"}}"#
             )),
             "{output}"
+        );
+    }
+
+    #[test]
+    fn replace_init_version_rewrites_every_version_in_the_initialize_request() {
+        let ver = env!("CARGO_PKG_VERSION");
+        let input = format!(
+            r#"{{"stdin":{{"jsonrpc":"2.0","id":0,"method":"initialize","params":{{"info":{{"name":"stead","version":"{ver}"}},"clientInfo":{{"name":"stead","version":"{ver}"}}}}}}}}"#
+        );
+        assert_eq!(
+            replace_init_version(&input),
+            r#"{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"info":{"name":"stead","version":"$VERSION"},"clientInfo":{"name":"stead","version":"$VERSION"}}}}"#
         );
     }
 
