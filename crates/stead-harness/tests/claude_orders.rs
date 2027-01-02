@@ -22,16 +22,30 @@
 //!   `system/api_retry`, `user` echoes/replays (including late replay after `started -> cancelled`
 //!   and joined echoes), `WithdrawSteer`, `FreshSession` resets, and `result` variants.
 //!
-//! Everything is deterministic, single-threaded, and in-memory (SplitMix64 + `BTreeMap`/`BTreeSet`)
-//! so this binary stays in `PURE_BINARIES` in `scripts/check-stress.ts`. On failure, a delta
-//! minimizer shrinks the step sequence to the shortest failing reproducer and prints a pasteable
-//! `play(...)` call.
+//! Everything is deterministic and in-memory (SplitMix64 + `BTreeMap`/`BTreeSet`), and every test
+//! that runs by default is single-threaded, so this binary stays in `PURE_BINARIES` in
+//! `scripts/check-stress.ts`. On failure, a delta minimizer shrinks the step sequence to the
+//! shortest failing reproducer and prints a pasteable `play(...)` call.
+//!
+//! The fixed seeds reach rare defects only when a change reshuffles their histories. To search more,
+//! run the ignored sweep with a new seed (`mise run check` and CI skip it):
+//!
+//! ```sh
+//! CLAUDE_ORDERS_SEED=2 mise run test -- -p stead-harness --test claude_orders \
+//!     --run-ignored only --success-output immediate sweep_seeded_orders
+//! ```
+//!
+//! `CLAUDE_ORDERS_SEED` defaults to 1 and `CLAUDE_ORDERS_COUNT`, the number of histories, to
+//! 60,000. The same seed and count play the same histories. A much larger count can outlast
+//! nextest's 120 s limit.
 
 #[path = "common/claude.rs"]
 mod common;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
+use std::panic::{AssertUnwindSafe, catch_unwind, set_hook, take_hook};
 
 use serde_json::{Value, json};
 use stead_harness::adapter::{Adapter, AdapterOutput, StateBlob};
@@ -4096,7 +4110,7 @@ fn format_repro(cfg: InitConfig, steps: &[Step], violation: &Violation, fn_name:
             "Failed at step #{idx}: {}",
             steps.get(idx).map_or_else(String::new, |&s| fmt_step(s))
         );
-    } else {
+    } else if !violation.message.starts_with(PANIC_PREFIX) {
         let _ = writeln!(out, "Failed during drain / idle verification");
     }
     let _ = writeln!(out, "\nPasteable regression test:");
@@ -5330,8 +5344,10 @@ fn generate_seeded_case(rng: &mut Rng, max_steps: usize) -> (InitConfig, Vec<Ste
         }
         steps.push(chosen);
         // Advance `sim` to keep generator choices aligned with the evolving wire state; if an
-        // invariant fails here, stop extending and let `play` minimize and report the failure.
-        if sim.apply_step(chosen, Some(steps.len() - 1)).is_err() {
+        // invariant fails or the adapter panics here, stop extending and let the caller replay,
+        // minimize, and report the failure.
+        let applied = catch_violation(|| sim.apply_step(chosen, Some(steps.len() - 1)).err());
+        if applied.is_some() {
             break;
         }
     }
@@ -5385,6 +5401,189 @@ fn seeded_restart_equivalence_matches_uninterrupted() {
         let (cfg, steps) = generate_seeded_case(&mut rng, len);
         play_with_restart_equivalence(cfg, &steps);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in Multi-Seed Sweep
+// ---------------------------------------------------------------------------
+
+const SWEEP_DEFAULT_SEED: u64 = 1;
+const SWEEP_DEFAULT_COUNT: usize = 60_000;
+/// One thread each. Fixed rather than taken from the machine, so that a seed and count play the
+/// same histories everywhere.
+const SWEEP_SHARDS: usize = 4;
+/// Failing histories minimized per violation group, shortest first. Minimizing every failure of a
+/// common defect would outlast nextest's limit.
+const SWEEP_MINIMIZED_PER_GROUP: usize = 5;
+const PANIC_PREFIX: &str = "panic: ";
+
+/// Failing histories whose violations read the same apart from their values.
+#[derive(Default)]
+struct FailureGroup {
+    count: usize,
+    /// The shortest of them, at most [`SWEEP_MINIMIZED_PER_GROUP`].
+    shortest: Vec<(InitConfig, Vec<Step>)>,
+}
+
+impl FailureGroup {
+    fn add(&mut self, other: Self) {
+        self.count += other.count;
+        self.shortest.extend(other.shortest);
+        // Stable, so ties stay in play order and the report stays deterministic.
+        self.shortest.sort_by_key(|(_, steps)| steps.len());
+        self.shortest.truncate(SWEEP_MINIMIZED_PER_GROUP);
+    }
+}
+
+thread_local! {
+    /// Set while [`catch_violation`] runs, for the sweep's panic hook.
+    static CATCHING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Returns a panic as a violation, so that the sweep keeps going and can minimize it.
+fn catch_violation(run: impl FnOnce() -> Option<Violation>) -> Option<Violation> {
+    let was_catching = CATCHING.replace(true);
+    let result = catch_unwind(AssertUnwindSafe(run));
+    CATCHING.set(was_catching);
+    result.unwrap_or_else(|payload| {
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown payload");
+        Some(Violation::new(None, format!("{PANIC_PREFIX}{message}")))
+    })
+}
+
+/// The first line of a violation's message without bracketed values or words holding digits.
+fn violation_group(message: &str) -> String {
+    let mut depth = 0_usize;
+    let mut kept = String::new();
+    for c in message.lines().next().unwrap_or_default().chars() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => kept.push(c),
+            _ => {}
+        }
+    }
+    let words: Vec<&str> = kept
+        .split_whitespace()
+        .map(|word| {
+            if word.contains(|c: char| c.is_ascii_digit()) {
+                "_"
+            } else {
+                word
+            }
+        })
+        .collect();
+    words.join(" ")
+}
+
+fn sweep_shard(seed: u64, count: usize) -> BTreeMap<String, FailureGroup> {
+    let mut rng = Rng(seed);
+    let mut groups = BTreeMap::<String, FailureGroup>::new();
+    for _ in 0..count {
+        let len = 10 + rng.below(18);
+        let (cfg, steps) = generate_seeded_case(&mut rng, len);
+        if let Some(violation) = catch_violation(|| run_history(cfg, &steps, false).err()) {
+            groups
+                .entry(violation_group(&violation.message))
+                .or_default()
+                .add(FailureGroup {
+                    count: 1,
+                    shortest: vec![(cfg, steps)],
+                });
+        }
+    }
+    groups
+}
+
+/// The shortest `play(...)` call that minimizing the group's histories finds.
+fn shortest_repro(name: &str, group: &FailureGroup) -> String {
+    group
+        .shortest
+        .iter()
+        .map(|(cfg, steps)| {
+            let cfg = *cfg;
+            let same_group = |candidate: &[Step]| {
+                catch_violation(|| reproduces_failure(cfg, candidate, false))
+                    .filter(|violation| violation_group(&violation.message) == name)
+            };
+            let (steps, violation) = if same_group(steps).is_some() {
+                minimize_by(steps, same_group)
+            } else {
+                let violation = catch_violation(|| run_history(cfg, steps, false).err())
+                    .expect("a failing history fails again");
+                (steps.clone(), violation)
+            };
+            (steps.len(), format_repro(cfg, &steps, &violation, "play"))
+        })
+        .min_by_key(|(len, _)| *len)
+        .map(|(_, repro)| repro)
+        .expect("a group has a history")
+}
+
+fn env_number<T: std::str::FromStr>(name: &str, default: T) -> T {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .unwrap_or_else(|_| panic!("{name}={value:?} is not a whole number")),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(e) => panic!("{name}: {e}"),
+    }
+}
+
+#[test]
+#[ignore = "opt-in search over more seeds; see the module docs"]
+fn sweep_seeded_orders() {
+    let seed = env_number("CLAUDE_ORDERS_SEED", SWEEP_DEFAULT_SEED);
+    let count = env_number("CLAUDE_ORDERS_COUNT", SWEEP_DEFAULT_COUNT);
+    let run = format!("CLAUDE_ORDERS_SEED={seed} CLAUDE_ORDERS_COUNT={count}");
+    // Up front as well as at the end, so that a run nextest ends for time still names them.
+    eprintln!("sweeping {run}");
+    // A panic in `ClaudeAdapter` can hit thousands of histories. The report names it once.
+    let print_panic = take_hook();
+    set_hook(Box::new(move |info| {
+        if !CATCHING.get() {
+            print_panic(info);
+        }
+    }));
+
+    let mut seeds = Rng(seed);
+    let mut groups = BTreeMap::<String, FailureGroup>::new();
+    std::thread::scope(|scope| {
+        let shards: Vec<_> = (0..SWEEP_SHARDS)
+            .map(|shard| {
+                let shard_seed = seeds.next_u64();
+                let shard_count = count / SWEEP_SHARDS + usize::from(shard < count % SWEEP_SHARDS);
+                scope.spawn(move || sweep_shard(shard_seed, shard_count))
+            })
+            .collect();
+        for shard in shards {
+            for (name, group) in shard.join().expect("sweep thread") {
+                groups.entry(name).or_default().add(group);
+            }
+        }
+    });
+
+    let failed: usize = groups.values().map(|group| group.count).sum();
+    let summary = format!(
+        "swept {run}: {failed} failing histories in {} groups",
+        groups.len()
+    );
+    eprintln!("{summary}");
+    if groups.is_empty() {
+        return;
+    }
+    for (name, group) in &groups {
+        eprintln!(
+            "\n== {} histories: {name}\n{}",
+            group.count,
+            shortest_repro(name, group)
+        );
+    }
+    panic!("{summary}");
 }
 
 #[test]
