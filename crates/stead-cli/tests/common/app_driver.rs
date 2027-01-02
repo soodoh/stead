@@ -33,7 +33,7 @@ use stead_protocol::layout::TabId;
 use stead_protocol::terminal::{TerminalId, TerminalPalette};
 use stead_vt::ClipboardTarget;
 
-use super::{PATIENCE, Scratch};
+use super::{PATIENCE, Scratch, is_view_response};
 
 /// The terminal sizes every snapshot covers: roomy, standard and narrow.
 pub const SIZES: [Size; 3] = [Size::new(120, 40), Size::new(80, 24), Size::new(60, 20)];
@@ -360,6 +360,14 @@ impl<A: HeadlessApp> AppDriver<A> {
                 return;
             }
         }
+    }
+
+    /// Feeds the app the events its Steady sends, up to and including the first response that
+    /// isn't to a `view_activity` or `view_close` request, which the app sends by itself.
+    pub fn wait_for_response(&mut self) {
+        self.wait_for(|event| {
+            matches!(event, ClientEvent::Response { .. }) && !is_view_response(event)
+        });
     }
 
     fn draw(&self) -> Terminal<TestBackend> {

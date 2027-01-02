@@ -62,6 +62,8 @@ run = [
   "bun run check:changesets",
   # Every OS-dependent file under crates/ or xtask/ is in os_paths in ci.yml, so its PRs are tested on macOS.
   "bun run check:os-paths",
+  # A stead-cli test that waits for any response can get the answer to a request the TUI sent itself.
+  "bun run check:response-waits",
   # Each tests/common/mod.rs with submodules only declares and re-exports them, so check:stress can
   # narrow an edit to the binaries that use it.
   "bun scripts/check-stress.ts --check-hubs",

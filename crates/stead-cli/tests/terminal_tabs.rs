@@ -5,7 +5,7 @@ mod common;
 
 use common::app_driver::{AppDriver, SIZES, SteadTui};
 use common::fake_steady::FakeSteady;
-use common::open_thread::{assert_hides, assert_shows, click_on, control, find, is_response};
+use common::open_thread::{assert_hides, assert_shows, click_on, control, find};
 use common::terminal_pane::*;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -334,7 +334,7 @@ fn a_t_opens_a_tab_after_the_open_one_with_a_shell_where_the_thread_runs() {
         asked_until(&steady, 1),
         [new_tab(NewTabPosition::AfterConversation)]
     );
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     let new = a_tab("tab_new", &json!({ "pane": NEW }));
     put_and_tell(&steady, &mut driver, with_tabs(2, &[new.clone(), logs()]));
     attach(&mut driver, 1);
@@ -359,7 +359,7 @@ fn a_new_tab_opens_whichever_comes_first_of_the_answer_and_the_layout() {
     let new = a_tab("tab_new", &json!({ "pane": NEW }));
     put_layout(&steady, with_tabs(2, &[new]));
     driver.key(alt('t'));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     attach(&mut driver, 1);
     assert_eq!(typed_into(&steady, &mut driver), NEW);
 }
@@ -371,7 +371,7 @@ fn a_new_tab_does_not_take_the_user_from_where_they_went_meanwhile() {
     let mut driver = open_on(&steady, ClientState::default(), "");
     driver.key(alt('t'));
     // The layout doesn't have it yet.
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     prefix(&mut driver, 'n');
     attach(&mut driver, 1);
     let new = a_tab("tab_new", &json!({ "pane": NEW }));
@@ -400,7 +400,7 @@ fn splitting_a_pane_starts_the_new_shell_in_the_directory_of_its_terminal() {
                 prefix(&mut driver, key);
             }
             assert_eq!(asked_until(&steady, before + 1)[before], expected);
-            driver.wait_for(is_response);
+            driver.wait_for_response();
         }
     }
 
@@ -422,14 +422,14 @@ fn the_new_shell_starts_where_the_thread_runs_if_that_directory_is_not_there() {
     let mut driver = open_at(&steady, TAB, terminal_pane(IN_TAB), "");
     attach(&mut driver, 1);
     driver.key(alt('v'));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     let requests = asked_until(&steady, 2);
     let beside = |cwd| new_split(IN_TAB, SplitDirection::Beside, cwd);
     assert_eq!(
         requests,
         [beside(Some("/work/stead/trm_tab")), beside(None)]
     );
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_hides(&driver, "in Steady's own words");
     let beside = split(
         "beside",
@@ -455,7 +455,7 @@ fn a_tab_or_pane_that_cannot_be_opened_says_why() {
         attach(&mut driver, 1);
         for key in ['t', 's'] {
             driver.key(alt(key));
-            driver.wait_for(is_response);
+            driver.wait_for_response();
             assert_shows(&driver, why);
             assert_eq!(typed_into(&steady, &mut driver), IN_TAB);
         }
@@ -525,7 +525,7 @@ fn a_shell_closes_at_once() {
     // It has been asked for.
     driver.key(alt('x'));
     assert_eq!(asked_until(&steady, 1), [close(TOP)]);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     // No other Pane had the focus before, so the first gets it.
     let beside = split(
         "beside",
@@ -584,7 +584,7 @@ fn a_program_is_not_ended_without_a_question() {
         driver.key(yes);
         assert_hides(&driver, question);
         assert_eq!(asked_until(&steady, at + 1)[at], close(TOP));
-        driver.wait_for(is_response);
+        driver.wait_for_response();
         driver.key(alt('x'));
     }
     assert_shows(&driver, question);
@@ -984,7 +984,7 @@ fn a_tab_of_any_kind_moves_and_the_conversation_does_not() {
     driver.key(alt('i'));
     let moved = with_tabs(1, &[future(), one_pane(), logs()]);
     assert_eq!(asked_until(&steady, 1), [edit(moved)]);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     // It is the first already, which is no error.
     prefix(&mut driver, '<');
     assert_eq!(driver.screen().matches(NEEDS_NEWER).count(), 1);
@@ -992,13 +992,13 @@ fn a_tab_of_any_kind_moves_and_the_conversation_does_not() {
     driver.key(alt('o'));
     let back = with_tabs(2, &[one_pane(), future(), logs()]);
     assert_eq!(asked_until(&steady, 2)[1], edit(back));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
 
     prefix(&mut driver, 'n');
     prefix(&mut driver, '<');
     let moved = with_tabs(3, &[one_pane(), logs(), future()]);
     assert_eq!(asked_until(&steady, 3)[2], edit(moved));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(active(&driver), at(LOGS_TAB, LOGS));
 
     prefix(&mut driver, 'p');
@@ -1404,7 +1404,7 @@ fn swapping_changes_places_with_the_neighbour_and_the_focus_stays_with_the_termi
             if key != 'K' {
                 expected.push(edit(with_tabs(revision, &[tab, logs()])));
                 assert_eq!(asked_until(&steady, expected.len()), expected, "{key}");
-                driver.wait_for(is_response);
+                driver.wait_for_response();
             }
             assert_eq!(active(&driver), at(TAB, TOP));
         }
@@ -1452,7 +1452,7 @@ fn a_pane_moves_to_a_tab_of_its_own_after_the_one_it_was_in() {
         assert_eq!(asked_until(&steady, 1), [edit(moved)]);
         assert_eq!(active(&driver), at("tab_trm_top", TOP));
         assert_eq!(remembered(&driver).zoomed, None);
-        driver.wait_for(is_response);
+        driver.wait_for_response();
         assert_eq!(typed_into(&steady, &mut driver), TOP);
 
         press(&mut driver, prefix, KeyCode::Char('!'));
@@ -1509,7 +1509,7 @@ fn prefix_t_renames_the_open_tab() {
         driver.key(KeyCode::Enter);
         assert_hides(&driver, "Rename the Tab");
         assert_eq!(asked_until(&steady, 1), [edit(named(1, Some("logs")))]);
-        driver.wait_for(is_response);
+        driver.wait_for_response();
         assert!(bar(&driver).contains("logs"), "{}", driver.screen());
 
         // Leaving it keeps the name, and no name at all takes it away.
@@ -1609,7 +1609,7 @@ fn resize_mode_moves_the_focused_panes_borders_by_one_cell_or_five() {
         for (key, sizes) in steps {
             driver.key(KeyCode::Char(key));
             assert_told(&steady, sizes);
-            driver.wait_for(is_response);
+            driver.wait_for_response();
         }
         // No other key does anything, and none reaches the program.
         driver.key(KeyCode::Char('x'));
@@ -1680,7 +1680,7 @@ fn the_keys_of_resize_mode_can_be_remapped() {
     // Outside resize mode as well.
     driver.key(alt('z'));
     assert_told(&steady, [(48, 36), (37, 18), (37, 17)]);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     prefix(&mut driver, 'r');
     driver.key(KeyCode::Char('l'));
     driver.key(KeyCode::Char('d'));
@@ -1732,7 +1732,7 @@ fn dragging_a_border_resizes_the_panes_beside_it() {
     let column = top.x - 1;
     drag(&mut driver, (column, top.y + 3), (column + 5, top.y + 8));
     assert_told(&steady, [(48, 36), (37, 18), (37, 17)]);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     // The row between the two at the right, which the mouse may leave on the way.
     let row = below.y - 1;
     let right = column + 20;
@@ -1769,7 +1769,7 @@ fn a_border_stops_where_a_pane_would_have_nothing_left_to_show() {
     let top = find(&driver, "$ echo trm_top");
     drag(&mut driver, (top.x - 1, top.y), (0, top.y));
     assert_told(&steady, [(2, 36), (83, 18), (83, 17)]);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     // It is as far as it goes.
     prefix(&mut driver, 'r');
     driver.key(KeyCode::Char('h'));
@@ -1864,17 +1864,17 @@ fn both_presets_move_open_split_zoom_and_close_by_the_prefix_table() {
                 expected,
                 "{config}{key}"
             );
-            driver.wait_for(is_response);
+            driver.wait_for_response();
         }
 
         press(&mut driver, prefix, KeyCode::Char('>'));
         expected.push(edit(with_tabs(1, &[logs(), nested()])));
         assert_eq!(asked_until(&steady, expected.len()), expected);
-        driver.wait_for(is_response);
+        driver.wait_for_response();
         press(&mut driver, prefix, KeyCode::Char('<'));
         expected.push(edit(with_tabs(2, &[nested(), logs()])));
         assert_eq!(asked_until(&steady, expected.len()), expected);
-        driver.wait_for(is_response);
+        driver.wait_for_response();
 
         // The conversation's Pane shows and hides.
         press(&mut driver, prefix, KeyCode::Char('1'));

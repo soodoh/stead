@@ -5,7 +5,7 @@ mod common;
 
 use common::app_driver::{AppDriver, SIZES, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
-use common::open_thread::{assert_hides, assert_shows, click_on, control, is_response};
+use common::open_thread::{assert_hides, assert_shows, click_on, control};
 use common::terminal_pane::*;
 use ratatui::crossterm::event::KeyCode;
 use serde_json::{Value, json};
@@ -114,7 +114,7 @@ fn prefix_t_opens_a_shell_the_first_time_and_then_hides_and_shows_it() {
     // One is being opened already.
     prefix(&mut driver, 't');
     assert_eq!(asked_until(&steady, 1), [open_in_pane()]);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     put_and_tell(&steady, &mut driver, shown(2));
     driver.wait_for(is_attached);
     assert!(pane_has_focus(&driver));
@@ -135,7 +135,7 @@ fn hiding_the_pane_keeps_its_terminal() {
     // It doesn't wait for Steady.
     assert_hides(&driver, "$ here");
     assert_eq!(asked_until(&steady, 1), [edit(hidden(1))]);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_app_snapshots!(driver, "hidden");
     let told = stored.lock().unwrap().clone();
     assert_eq!(told, hidden(2));
@@ -332,11 +332,11 @@ fn a_conflict_applies_the_edit_to_the_newer_layout() {
     // Another Device was first, and the index hasn't told yet.
     *stored.lock().unwrap() = renamed(shown(5));
     prefix(&mut driver, 't');
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     let requests = asked_until(&steady, 2);
     assert_eq!(requests, [edit(hidden(1)), edit(renamed(hidden(5)))]);
     assert_hides(&driver, "$ here");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     let told = stored.lock().unwrap().clone();
     assert_eq!(told, renamed(hidden(6)));
     // What the index says late is older than what Steady has answered.
@@ -354,7 +354,7 @@ fn an_edit_of_a_pane_that_has_gone_is_dropped_without_a_word() {
     let mut driver = open(&steady);
     *stored.lock().unwrap() = layout(2, Value::Null);
     prefix(&mut driver, 't');
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(asked(&steady).len(), 1);
     // The composer has the focus again.
     driver.key(KeyCode::Char('x'));
@@ -373,7 +373,7 @@ fn what_another_device_wants_too_is_not_sent_again() {
     driver.wait_for(is_attached);
     *stored.lock().unwrap() = hidden(2);
     prefix(&mut driver, 't');
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(asked(&steady).len(), 1);
     assert_hides(&driver, "$ here");
 }
@@ -391,16 +391,16 @@ fn edits_go_out_one_after_the_other() {
     assert_hides(&driver, "$ here");
     asked_until(&steady, 1);
     assert_eq!(asked(&steady), [edit(hidden(1))]);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     // To show it and hide it again comes to nothing.
     assert_eq!(asked(&steady).len(), 1);
 
     prefix(&mut driver, 't');
     prefix(&mut driver, 't');
     assert_eq!(asked_until(&steady, 2)[1], edit(shown(2)));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(asked_until(&steady, 3)[2], edit(hidden(3)));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_eq!(*stored.lock().unwrap(), hidden(4));
     assert_hides(&driver, "$ here");
 }
@@ -438,7 +438,7 @@ fn a_conflict_that_is_answered_late_does_not_bring_an_older_layout_back() {
     put_layout(&steady, hidden(2));
     put_layout(&steady, shown(3));
     prefix(&mut driver, 't');
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     driver.wait_for(is_attached);
     assert_shows(&driver, "$ here");
 }
@@ -455,7 +455,7 @@ fn a_refused_edit_is_undone_and_explained() {
     driver.wait_for(is_attached);
     prefix(&mut driver, 't');
     assert_hides(&driver, "$ here");
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "the layout is too large");
     driver.wait_for(is_attached);
     assert_shows(&driver, "$ here");
@@ -490,7 +490,7 @@ fn a_terminal_that_cannot_be_opened_says_why() {
     refuse(&steady, ErrorCode::ThreadNotOpen, "the Thread isn't open");
     let mut driver = open(&steady);
     prefix(&mut driver, 't');
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "the Thread isn't open");
     // It can be tried again.
     prefix(&mut driver, 't');
@@ -501,7 +501,7 @@ fn a_terminal_that_cannot_be_opened_says_why() {
     refuse(&steady, ErrorCode::UnknownProject, "in Steady's own words");
     let mut driver = open(&steady);
     prefix(&mut driver, 't');
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "Only a Thread in a Project has Terminals");
 }
 
@@ -513,7 +513,7 @@ fn a_terminal_that_another_device_opened_first_is_shown_instead() {
     let mut driver = open(&steady);
     prefix(&mut driver, 't');
     // The answer may come before the index tells of the other one.
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_shows(&driver, "it holds one already");
     put_and_tell(&steady, &mut driver, shown(2));
     driver.wait_for(is_attached);
@@ -531,7 +531,7 @@ fn a_terminal_that_another_device_opened_and_hid_is_shown_when_steady_refuses() 
     *stored.lock().unwrap() = hidden(3);
     put_layout(&steady, hidden(3));
     prefix(&mut driver, 't');
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     driver.wait_for(is_attached);
     assert!(pane_has_focus(&driver));
     assert_hides(&driver, "it holds one already");

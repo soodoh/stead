@@ -362,10 +362,6 @@ fn is_log(event: &ClientEvent) -> bool {
     matches!(event, ClientEvent::ThreadLogSnapshot { .. })
 }
 
-fn is_response(event: &ClientEvent) -> bool {
-    matches!(event, ClientEvent::Response { .. }) && !common::is_view_response(event)
-}
-
 fn open(steady: &FakeSteady) -> Driver {
     let mut driver = AppDriver::new(
         SteadTui::on_device("/work/stead", ClientState::default()),
@@ -659,7 +655,7 @@ fn choosing_projects_opens_last_view_or_newest_thread_or_new_draft_and_keeps_mis
     prefixed(&mut driver, 's');
     press(&mut driver, "alpha");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_open(&driver, "Alpha / New thread");
     assert_eq!(
         asked(&steady),
@@ -689,7 +685,7 @@ fn failing_draft_creation_on_inactive_project_lands_in_its_needs_you() {
     prefixed(&mut driver, 's');
     press(&mut driver, "zeta");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_open(&driver, "zeta / Needs you");
     assert!(driver.screen().contains("directory not found"));
 }
@@ -716,7 +712,7 @@ fn alt_h_and_alt_l_step_in_picker_order() {
     driver.key(alt('L'));
     assert_open(&driver, "Stead / Newest stead");
     driver.key(alt('L'));
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_open(&driver, "Alpha / New thread");
 }
 
@@ -759,7 +755,7 @@ fn switch_project_returns_to_remembered_page_view_and_blank_draft_only_project()
     prefixed(&mut driver, 's');
     press(&mut driver, "alpha");
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert_open(&driver, "Alpha / New thread");
     prefixed(&mut driver, 's');
     press(&mut driver, "blog");
@@ -1442,7 +1438,7 @@ fn alt_n_in_all_projects_opens_new_thread_picker_fuzzy_ranks_and_opens_draft() {
     assert!(!filtered.contains("blog"), "{filtered}");
 
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     driver.wait_for(is_log);
     assert_open(&driver, "Stead / New thread");
     assert_shows(&driver, "What should we work on in Stead?");
@@ -1493,7 +1489,7 @@ fn new_thread_picker_adds_unregistered_repo_before_creating_draft_and_refuses_no
     press(&mut driver, "/work/not-git");
     assert!(new_thread_picker_text(&driver).contains("Add not-git"));
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     let refused = new_thread_picker_text(&driver);
     assert!(refused.contains("git init"), "{refused}");
     assert_app_snapshots!(driver, "new_thread_picker_not_git");
@@ -1603,7 +1599,7 @@ fn new_thread_picker_clones_url_and_owner_repo_with_waiting_state_and_id_matchin
     press(&mut driver, "soodoh/fail");
     assert!(new_thread_picker_text(&driver).contains("Clone fail"));
     driver.key(KeyCode::Enter);
-    driver.wait_for(is_response);
+    driver.wait_for_response();
     assert!(new_thread_picker_text(&driver).contains("project.clone_dir"));
 
     // Start cloning `soodoh/demo`; picker enters a waiting state and ignores extra typing/Enter.
