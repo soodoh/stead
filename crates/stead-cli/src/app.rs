@@ -2003,7 +2003,12 @@ impl App {
                 self.popover_answered(request_id, outcome);
                 Vec::new()
             }
-            (RequestBody::ThreadSearch { .. } | RequestBody::FileSearch { .. }, outcome) => {
+            (
+                RequestBody::ThreadSearch { .. }
+                | RequestBody::FileSearch { .. }
+                | RequestBody::DirectorySuggest { .. },
+                outcome,
+            ) => {
                 self.palette_answered(request_id, outcome);
                 Vec::new()
             }

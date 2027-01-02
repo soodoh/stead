@@ -345,6 +345,26 @@ fn resolve_root_path(path: &Path) -> PathBuf {
     resolved
 }
 
+/// What a directory's `.git` is. Only a directory with a `.git` directory counts as a git
+/// repository, both under a Project root and in `directory_suggest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DotGit {
+    /// A repository's own `.git` directory.
+    Directory,
+    /// A linked worktree's or submodule's `.git` file, or anything else that isn't a directory.
+    Other,
+    /// There is none.
+    Absent,
+}
+
+pub(crate) fn dot_git(directory: &Path) -> DotGit {
+    match fs::symlink_metadata(directory.join(".git")) {
+        Ok(meta) if meta.is_dir() => DotGit::Directory,
+        Ok(_) => DotGit::Other,
+        Err(_) => DotGit::Absent,
+    }
+}
+
 fn walk_dir(
     dir: &Path,
     rel_prefix: &str,
@@ -384,15 +404,15 @@ fn walk_dir(
             continue;
         }
         let entry_path = entry.path();
-        match fs::symlink_metadata(entry_path.join(".git")) {
-            Ok(meta) if meta.is_dir() => {
+        match dot_git(&entry_path) {
+            DotGit::Directory => {
                 // Found a repository; never descend into it or watch inside it.
                 result.scan.repos.push(entry_path);
             }
-            Ok(_) => {
+            DotGit::Other => {
                 // `.git` file (linked worktree or submodule) or non-directory: skip and never descend.
             }
-            Err(_) => {
+            DotGit::Absent => {
                 // Plain directory within `1..=max_depth`: watch it so `git init` here is detected.
                 result.record_watch_dir(entry_path.clone(), level);
                 if level < max_depth {
