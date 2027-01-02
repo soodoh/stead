@@ -1,4 +1,10 @@
-import type { ExternalStore, RequestBody, Ulid, UuidV7 } from "@stead/client";
+import type {
+	ExternalStore,
+	RequestBody,
+	ThreadId,
+	Ulid,
+	UuidV7,
+} from "@stead/client";
 import {
 	createContext,
 	createElement,
@@ -6,7 +12,12 @@ import {
 	useContext,
 	useSyncExternalStore,
 } from "react";
-import type { AppStoreSnapshot, RequestOutcome } from "./connections.ts";
+import type {
+	AppStoreSnapshot,
+	EnvironmentConnectionSnapshot,
+	RequestOutcome,
+} from "./connections.ts";
+import type { ThreadLogSession } from "./thread-log-session.ts";
 
 /** Public client store interface consumed by React Views (reusable by a Tauri shell). */
 export interface AppStore extends ExternalStore<AppStoreSnapshot> {
@@ -15,6 +26,10 @@ export interface AppStore extends ExternalStore<AppStoreSnapshot> {
 		body: RequestBody,
 		options?: { readonly clientRequestId?: UuidV7 | null },
 	): Promise<RequestOutcome>;
+	openThreadLog(
+		environmentId: Ulid,
+		threadId: ThreadId,
+	): ThreadLogSession | undefined;
 }
 
 const AppStoreContext = createContext<AppStore | null>(null);
@@ -47,4 +62,16 @@ export function useExternalStore<T>(store: ExternalStore<T>): T {
 /** Reads the top-level connection and index summary snapshot via `useSyncExternalStore`. */
 export function useAppSnapshot(): AppStoreSnapshot {
 	return useExternalStore(useAppStore());
+}
+
+/** Reads one Environment's snapshot, re-rendering only when that Environment changes. */
+export function useEnvironment(
+	environmentId: Ulid,
+): EnvironmentConnectionSnapshot | undefined {
+	const store = useAppStore();
+	return useSyncExternalStore(store.subscribe, () =>
+		store
+			.getSnapshot()
+			.environments.find((env) => env.entry.environmentId === environmentId),
+	);
 }

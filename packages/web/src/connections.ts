@@ -13,6 +13,8 @@ import {
 	type RequestError,
 	type RequestId,
 	type ResponseBody,
+	type SubscriptionId,
+	type ThreadId,
 	type TransportDialer,
 	type Ulid,
 	type Upgrade,
@@ -28,6 +30,10 @@ import {
 	findServingEnvironment,
 } from "@stead/client/browser-storage";
 import { buildsEqual } from "./build.ts";
+import {
+	ClientThreadLogSession,
+	type ThreadLogSession,
+} from "./thread-log-session.ts";
 
 /** Minimal `sessionStorage` surface used by the Serving Environment reload guard. */
 export interface StorageLike {
@@ -141,6 +147,7 @@ interface ManagedEnvironment {
 	detachReconnect: (() => void) | undefined;
 	detachIndex: (() => void) | undefined;
 	pendingRequests: Map<RequestId, PendingRequest>;
+	threadLogs: Map<SubscriptionId, ClientThreadLogSession>;
 	snapshot: EnvironmentConnectionSnapshot;
 }
 
@@ -276,6 +283,7 @@ function createManagedEnvironment(
 		detachReconnect: undefined,
 		detachIndex: undefined,
 		pendingRequests: new Map(),
+		threadLogs: new Map(),
 		snapshot: makeEnvSnapshot(entry, isServing, state, undefined, false),
 	};
 }
@@ -363,6 +371,27 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 		return new Promise<RequestOutcome>((resolve, reject) => {
 			record.pendingRequests.set(requestId, { resolve, reject });
 		});
+	}
+
+	/**
+	 * Subscribes to a tail window of one Thread's log, for one open conversation to close when it
+	 * goes. Returns `undefined` when the Environment has no client to ask.
+	 */
+	openThreadLog(
+		environmentId: Ulid,
+		threadId: ThreadId,
+	): ThreadLogSession | undefined {
+		const record = this.managed.get(environmentId);
+		if (record?.client === undefined || this.disposed) {
+			return undefined;
+		}
+		const session: ClientThreadLogSession = new ClientThreadLogSession(
+			record.client,
+			threadId,
+			() => record.threadLogs.delete(session.subscriptionId),
+		);
+		record.threadLogs.set(session.subscriptionId, session);
+		return session;
 	}
 
 	/** Loads paired Environments and the browser Device key, then opens one connection per Environment. */
@@ -721,6 +750,13 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 						record.indexSubscriptionFailed = true;
 						this.refreshEnvironment(record);
 					}
+					record.threadLogs.get(event.subscription_id)?.handleEvent(event);
+					break;
+				case "thread_log_snapshot":
+				case "thread_log_entry":
+				case "thread_log_page":
+				case "thread_log_page_failed":
+					record.threadLogs.get(event.subscription_id)?.handleEvent(event);
 					break;
 				case "response": {
 					const pending = record.pendingRequests.get(event.request_id);
