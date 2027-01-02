@@ -179,6 +179,11 @@ const REGIONAL: &[(Contexts, &str, Action)] = &[
     (PAGES, "Esc", Action::Close),
     (
         &[Context::OnPage(Page::Usage)],
+        "%",
+        Action::ToggleUsageShow,
+    ),
+    (
+        &[Context::OnPage(Page::Usage)],
         "t",
         Action::ToggleUsageUnit,
     ),

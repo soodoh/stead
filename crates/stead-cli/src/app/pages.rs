@@ -2,8 +2,8 @@
 //! its tab, its folds and its filters on this Device, and that a [`PageRoute`] opens.
 //!
 //! This is what they have in common. Each page gets its content in a ticket of its own, and gives
-//! its rows to [`App::list`]. A tab that has figures instead, such as Usage's Cost & tokens,
-//! builds them itself.
+//! its rows to [`App::list`]. Usage's tabs build theirs themselves: Quota its rows, from the
+//! Environment index, and Cost & tokens figures in place of rows.
 
 pub mod cost;
 pub mod projects;
@@ -215,8 +215,13 @@ impl ViewState<'_> {
 
         let is_searching = self.page_state.is_searching;
         let shown_record = self.page_state.shown_record.as_ref();
-        let list = self.lists.get(&tab);
-        let mut groups = list.cloned().unwrap_or_default();
+        // Quota's rows are made from the Environment index, and the other tabs' are given.
+        let list = match tab {
+            PageTab::Quota => Some(self.quota_groups()),
+            tab => self.lists.get(&tab).cloned(),
+        };
+        let is_built = list.is_some();
+        let mut groups = list.unwrap_or_default();
         for group in &mut groups {
             let has_record = |id: &String| group.rows.iter().any(|row| row.id == *id);
             group.folded =
@@ -230,15 +235,17 @@ impl ViewState<'_> {
                 if row.url.as_deref().is_some_and(is_url) {
                     row.hints.extend(hint(Action::OpenLink, "open link"));
                 }
-                if is_narrow {
+                // A nested row has no sheet: Enter opens what it is of.
+                if is_narrow && !row.nested {
                     row.hints.splice(..0, hint(Action::Open, "details"));
                 }
             }
         }
-        let mut empty = match list {
-            None => NOT_BUILT,
-            Some(_) if filters.is_empty() => "Nothing here.",
-            Some(_) => "Nothing matches the search and the filters.",
+        let mut empty = match tab {
+            _ if !is_built => NOT_BUILT,
+            PageTab::Quota if filters.is_empty() => "No quota has been reported.",
+            _ if filters.is_empty() => "Nothing here.",
+            _ => "Nothing matches the search and the filters.",
         }
         .to_owned();
         let mut figures = None;
@@ -258,6 +265,7 @@ impl ViewState<'_> {
         let page_hints = [
             hint(Action::SearchPage, "search").filter(|_| is_searchable(tab)),
             hint(Action::FilterPage, "filter").filter(|_| !offered.is_empty()),
+            hint(Action::ToggleUsageShow, self.other_figure()).filter(|_| tab == PageTab::Quota),
             hint(Action::ToggleUsageUnit, self.other_unit())
                 .filter(|_| tab == PageTab::CostAndTokens),
             hint(Action::ToggleUsageBreakdown, self.other_breakdown())
@@ -444,6 +452,9 @@ impl App {
             // On a wide screen, the detail shows already. What else opening a row does comes with
             // each page.
             Outcome::Open(id) => {
+                if let Some(effects) = self.open_waiting_thread(&id) {
+                    return effects;
+                }
                 if render::is_narrow(self.size) && !self.shows_sheet() {
                     self.page_state.sheet = Some(OpenSheet::new(id));
                 }

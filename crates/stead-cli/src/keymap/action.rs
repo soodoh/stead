@@ -74,6 +74,7 @@ actions! {
     SearchPage "search_page" "Search the page",
     FilterPage "filter_page" "Filter the page",
     OpenLink "open_link" "Open the link in the browser",
+    ToggleUsageShow "toggle_usage_show" "Switch between left and used",
     ToggleUsageUnit "toggle_usage_unit" "Switch between cost and tokens",
     ToggleUsageBreakdown "toggle_usage_breakdown" "Switch between Model and Day",
 

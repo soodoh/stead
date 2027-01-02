@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/usage.rs
+---
+" ≡ stead / Usage                                            "
+"────────────────────────────────────────────────────────────"
+"┃  Quota   Cost                                             "
+"┃                                                           "
+"┃   ▾ Billing accounts                                   3  "
+"┃ ›    work                       7d 9% left · in 79h 00m  "
+"┃       Waiting for a reset                                 "
+"┃       ↳ Triage the issue                       in 2h 15m  "
+"┃         Run: run-7 · step implement                       "
+"┃     ◈ corp                  weekly 60% left · in 84h 00m  "
+"┃       Waiting for a reset                                 "
+"┃       ↳ Port the parser                        in 2h 15m  "
+"┃      gemini                        5h 80% left · 2h old  "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃                                                           "
+"┃   Enter details · / search · % show used · Tab next tab   "
+"┃   z fold                                                  "
+" stead  ● local  Opened stead, the Project of this… F1 keys "
