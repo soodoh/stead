@@ -369,8 +369,8 @@ const SEARCH_ORIGINS: [(Origin, &str); 3] = [
     (Origin::Migrated, "migrated"),
 ];
 
-/// In-flight state and results for one Command Palette query channel (`ThreadSearch` or
-/// `FileSearch`).
+/// In-flight state and results for one picker query channel (`ThreadSearch`, `FileSearch` or
+/// `DirectorySuggest`).
 #[derive(Clone, Debug)]
 pub(crate) struct QuerySlot<T> {
     pub(crate) items: Vec<T>,
@@ -445,7 +445,8 @@ impl<T> QuerySlot<T> {
     }
 }
 
-/// Transient state for the Command Palette's Thread search and the fuzzy file picker.
+/// Transient state for the Command Palette's Thread search, the fuzzy file picker and the New
+/// thread picker's zoxide rows.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PaletteState {
     pub(crate) chip_filters: SearchFilters,
@@ -454,6 +455,7 @@ pub(crate) struct PaletteState {
     search_mode: bool,
     pub(crate) search: QuerySlot<ThreadSearchHit>,
     pub(crate) files: QuerySlot<FileSearchMatch>,
+    pub(crate) directories: QuerySlot<String>,
 }
 
 /// Splits an optional `:line` suffix (1-based) from a file picker query.
@@ -1410,14 +1412,18 @@ impl App {
         effects
     }
 
-    /// Refreshes the active Command Palette or file picker request after its query or filters
-    /// change.
+    /// Refreshes the active Command Palette, file picker or New thread picker request after its
+    /// query or filters change.
     pub(super) fn sync_palette_query(&mut self) -> Vec<Effect> {
         let Some(Popup::Picker { kind, query, .. }) = &self.popup else {
             return Vec::new();
         };
         if *kind == PickerKind::Files {
             return self.sync_file_search(query.clone());
+        }
+        if *kind == PickerKind::NewThread {
+            let query = query.clone();
+            return self.sync_directory_suggest(&query);
         }
         if !self.command_palette.is_thread_search(*kind, query) {
             self.command_palette.search.clear();
@@ -1471,6 +1477,25 @@ impl App {
             limit: None,
         };
         self.command_palette.files.begin(body).into_iter().collect()
+    }
+
+    /// Asks for the zoxide rows that answer the New thread picker's query, unless
+    /// `new_thread.zoxide` turns them off.
+    fn sync_directory_suggest(&mut self, query: &str) -> Vec<Effect> {
+        if !self.loaded.config.new_thread.zoxide {
+            self.command_palette.directories.clear();
+            return Vec::new();
+        }
+        let query = query.trim();
+        let body = RequestBody::DirectorySuggest {
+            query: (!query.is_empty()).then(|| query.to_owned()),
+            limit: None,
+        };
+        self.command_palette
+            .directories
+            .begin(body)
+            .into_iter()
+            .collect()
     }
 
     /// Cycles one Thread search filter chip and re-runs the search.
@@ -1533,10 +1558,11 @@ impl App {
     pub(super) fn palette_requested(&mut self, id: RequestId, body: &RequestBody) {
         self.command_palette.search.requested(id, body);
         self.command_palette.files.requested(id, body);
+        self.command_palette.directories.requested(id, body);
     }
 
-    /// Applies a `ThreadSearch` or `FileSearch` response if it belongs to the latest in-flight
-    /// query.
+    /// Applies a `ThreadSearch`, `FileSearch` or `DirectorySuggest` response if it belongs to the
+    /// latest in-flight query.
     pub(super) fn palette_answered(&mut self, request_id: RequestId, outcome: Outcome) {
         if self.command_palette.search.take_if_in_flight(request_id) {
             self.changed = true;
@@ -1546,6 +1572,18 @@ impl App {
                 }
                 Outcome::Error(error) => self.command_palette.search.finish_error(error.message),
                 Outcome::Result(_) => {}
+            }
+            return;
+        }
+        if self
+            .command_palette
+            .directories
+            .take_if_in_flight(request_id)
+        {
+            self.changed = true;
+            // A refusal only means that there are no zoxide rows.
+            if let Outcome::Result(ResponseBody::DirectorySuggestions { directories }) = outcome {
+                self.command_palette.directories.finish(directories, false);
             }
             return;
         }

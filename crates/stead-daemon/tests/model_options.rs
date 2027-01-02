@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::Arc;
 
-use common::claude::{FakeClaude, Follower, says, shape};
+use common::claude::{FakeClaude, Follower, read_complete_stdin_log, says, shape};
 use common::{Home, outcome, wait_for};
 use serde_json::{Value, json};
 use stead_client::{Client, RequestId};
@@ -56,6 +56,7 @@ fn install(home: &Home, scenario: &Scenario, threads: &str) -> FakeClaude {
         profile("launch", "fake-launch", ""),
         profile("unknown", "fake-unknown", ""),
         profile("claude", "claude", ""),
+        profile("agent", "acp", ""),
     ];
     let config = home.paths().config;
     fs::create_dir_all(&config).unwrap();
@@ -923,6 +924,8 @@ fn notices(thread: &Follower) -> Vec<String> {
     let items = shape(&thread.items()).into_iter();
     items
         .filter_map(|item| Some(item.strip_prefix("notice: ")?.to_owned()))
+        // No version of an ACP agent is tested.
+        .filter(|notice| !notice.starts_with("Stead wasn't tested"))
         .collect()
 }
 
@@ -1727,4 +1730,166 @@ done
         ]
     );
     assert_eq!(lines[4]["request"]["settings"], json!({"fastMode": false}));
+}
+
+/// What an ACP Harness was sent: its messages, and the config options it was told to set.
+fn acp_received(home: &Home) -> Vec<String> {
+    let log = home.claude().with_file_name("fake").join("stdin.jsonl");
+    let entries = read_complete_stdin_log(&log).unwrap().into_iter();
+    let what = entries.filter_map(|entry| {
+        let params = &entry.raw["params"];
+        match entry.raw["method"].as_str()? {
+            "session/set_config_option" => Some(format!(
+                "{}={}",
+                params["configId"].as_str().unwrap(),
+                params["value"]
+            )),
+            "session/prompt" => params["prompt"][0]["text"].as_str().map(str::to_owned),
+            _ => None,
+        }
+    });
+    what.collect()
+}
+
+/// `deep` in a category that an ACP agent's model options have.
+fn acp_deep() -> ModelOptionSpec {
+    deep().in_category("model_config")
+}
+
+/// An ACP agent whose model offers these options, and that answers with these texts.
+fn acp_agent(options: Vec<ModelOptionSpec>, texts: &[&str]) -> Scenario {
+    let scenario = Scenario::acp_v2().with_model_options("", options);
+    let turns = texts.iter().map(|text| says(text));
+    turns.fold(scenario, Scenario::with_turn)
+}
+
+#[test]
+fn a_speed_that_an_acp_agent_remembers_is_set_to_standard_before_the_message() {
+    let home = Home::new();
+    let scenario = acp_agent(vec![fast().at(true), acp_deep()], &["One"]);
+    install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("agent", []));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    assert_eq!(acp_received(&home), ["fast=false", "Go"]);
+    check_notices(&thread, &[&["`fast`", "at on", "back to off"]]);
+    assert_eq!(chosen(&thread.thread()), json!({}));
+    Record::of(&home, &thread).wait_for(&["fast=false", "deep=false"]);
+}
+
+#[test]
+fn a_chosen_option_reaches_an_acp_agent_before_the_message() {
+    let home = Home::new();
+    let scenario = acp_agent(vec![fast(), acp_deep()], &["One"]);
+    install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("agent", [("fast", on()), ("deep", on())]));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    assert_eq!(acp_received(&home), ["deep=true", "fast=true", "Go"]);
+    check_notices(&thread, &[]);
+    Record::of(&home, &thread).wait_for(&["fast=true", "deep=true"]);
+}
+
+#[test]
+fn a_change_that_an_acp_agent_refuses_goes_back_to_the_value_in_force() {
+    let home = Home::new();
+    let offered = vec![
+        fast().refused("No credits."),
+        acp_deep().at(true).refused("Not on this plan."),
+    ];
+    let scenario = acp_agent(offered, &["One", "Two"]);
+    install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("agent", []));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+
+    thread.set(set([
+        ("fast", on()),
+        ("deep", Some(ModelOptionValue::Switch(false))),
+    ]));
+    thread.wait_until("the notices", |_| notices(&thread).len() == 2);
+    check_notices(
+        &thread,
+        &[&["`deep`", "Not on this plan."], &["`fast`", "No credits."]],
+    );
+    wait_for("the values in force", || {
+        (chosen(&thread.thread()) == json!({"fast": false, "deep": true})).then_some(())
+    });
+    thread.send("More");
+    thread.wait_for_turns(2);
+}
+
+#[test]
+fn a_faster_speed_that_stays_after_a_refusal_is_not_taken_over() {
+    let home = Home::new();
+    let offered = vec![fast().at(true).refused("It can't be turned off.")];
+    let scenario = acp_agent(offered, &["One"]);
+    install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    // The Thread asks for standard, and the agent stays at the faster speed.
+    let off = Some(ModelOptionValue::Switch(false));
+    let thread = new_thread(&home, on_profile("agent", [("fast", off)]));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    assert_eq!(acp_received(&home), ["fast=false", "Go"]);
+    check_notices(
+        &thread,
+        &[
+            &["`fast`", "It can't be turned off."],
+            &["`fast`", "still runs at on"],
+        ],
+    );
+    assert_eq!(chosen(&thread.thread()), json!({"fast": false}));
+}
+
+#[test]
+fn a_chosen_option_that_an_acp_agent_does_not_offer_is_removed() {
+    let home = Home::new();
+    let scenario = acp_agent(Vec::new(), &["One", "Two"]);
+    install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+    let thread = new_thread(&home, on_profile("agent", [("fast", on())]));
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    thread.send("More");
+    thread.wait_for_turns(2);
+    assert_eq!(acp_received(&home), ["Go", "More"]);
+    check_notices(&thread, &[&["`fast`"]]);
+    assert_eq!(chosen(&thread.thread()), json!({}));
+}
+
+#[test]
+fn a_speed_that_the_first_model_with_one_brings_is_set_back_before_the_message() {
+    let home = Home::new();
+    // Only `big` has a speed, which the agent remembers as on.
+    let scenario =
+        acp_agent(Vec::new(), &["One", "Two"]).with_model_options("big", vec![fast().at(true)]);
+    install(&home, &scenario, "");
+    let _steady = home.start(options(&home));
+
+    // The model is chosen at launch.
+    let mut chosen_first = on_profile("agent", []);
+    chosen_first.model = Some("big".to_owned());
+    let thread = new_thread(&home, chosen_first);
+    thread.send("Go");
+    thread.wait_for_turns(1);
+    assert_eq!(acp_received(&home), [r#"model="big""#, "fast=false", "Go"]);
+    check_notices(&thread, &[&["`fast`", "at on", "back to off"]]);
+
+    // It is chosen while the process runs.
+    let sent = acp_received(&home).len();
+    let thread = new_thread(&home, on_profile("agent", []));
+    thread.send("First");
+    thread.wait_for_turns(1);
+    thread.set(on_model("big"));
+    thread.send("Back");
+    thread.wait_for_turns(2);
+    assert_eq!(
+        acp_received(&home)[sent..],
+        ["First", r#"model="big""#, "fast=false", "Back"]
+    );
+    check_notices(&thread, &[&["`fast`", "at on", "back to off"]]);
 }

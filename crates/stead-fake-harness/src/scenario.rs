@@ -107,6 +107,9 @@ pub struct ModelOptionSpec {
     /// How long the Harness takes to set it.
     #[serde(default)]
     pub delay_ms: u64,
+    /// The error that an ACP Harness answers a change of it with, if it refuses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<String>,
 }
 
 impl ModelOptionSpec {
@@ -122,6 +125,7 @@ impl ModelOptionSpec {
             held_back: None,
             is_fixed: false,
             delay_ms: 0,
+            refusal: None,
             id,
         }
     }
@@ -162,6 +166,13 @@ impl ModelOptionSpec {
     #[must_use]
     pub fn after_ms(mut self, delay_ms: u64) -> Self {
         self.delay_ms = delay_ms;
+        self
+    }
+
+    /// Has an ACP Harness refuse to set it, with this error.
+    #[must_use]
+    pub fn refused(mut self, error: impl Into<String>) -> Self {
+        self.refusal = Some(error.into());
         self
     }
 

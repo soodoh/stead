@@ -24,6 +24,8 @@ pub struct Config {
     pub sidebar: Sidebar,
     /// Usage figures.
     pub usage: Usage,
+    /// The New thread picker that All Projects opens.
+    pub new_thread: NewThread,
     /// Terminals.
     pub terminal: Terminal,
     /// What the bottom bar calls the Tabs.
@@ -49,6 +51,7 @@ impl Default for Config {
             diff: Diff::default(),
             sidebar: Sidebar::default(),
             usage: Usage::default(),
+            new_thread: NewThread::default(),
             terminal: Terminal::default(),
             tabs: Tabs::default(),
             harness: look::default_harnesses(),
@@ -301,6 +304,20 @@ pub enum SidebarGroup {
 pub struct Usage {
     /// Which figure shows, in the statusline and on the Usage page.
     pub show: UsageFigure,
+}
+
+/// `[new_thread]`: the New thread picker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct NewThread {
+    /// Offer the git repositories that zoxide knows and that aren't Projects yet.
+    pub zoxide: bool,
+}
+
+impl Default for NewThread {
+    fn default() -> Self {
+        Self { zoxide: true }
+    }
 }
 
 /// `[terminal]`: Terminals.

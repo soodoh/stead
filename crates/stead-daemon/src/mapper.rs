@@ -2173,6 +2173,11 @@ impl<F: FnMut() -> Ulid> Mapper<'_, F> {
                     self.updates.model_options = update;
                 }
             }
+            EventKind::ModelOptionRefused { option } => {
+                if self.event.scope.is_none() {
+                    self.state.options.change_refused(option);
+                }
+            }
             EventKind::BackgroundWorkChanged { report } => {
                 if self.event.scope.is_none() {
                     let report = wire_background_work_report(report);
