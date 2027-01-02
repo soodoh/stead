@@ -803,14 +803,14 @@ impl ViewState<'_> {
                 .enumerate()
                 .map(|(index, file)| (Choice::OpenableFile(index), file.label.clone()))
                 .collect(),
-            PickerKind::Attach => return self.path_choices(query),
+            PickerKind::Attach => return self.completions(query),
         };
         matching(choices, query)
     }
 
     /// What "Attach file…" lists for a typed path: what the directory has that begins with the
     /// name, which comes first if one is it. Hidden files show once their dot is typed.
-    fn path_choices(&self, typed: &str) -> Vec<Choice> {
+    fn completions(&self, typed: &str) -> Vec<Choice> {
         let Ok(entries) = &self.listing.entries else {
             return Vec::new();
         };

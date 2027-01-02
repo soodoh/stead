@@ -5,7 +5,7 @@
 //! The app reads neither the clipboard nor any file: it asks with [`Effect::ReadClipboard`],
 //! [`Effect::ReadFiles`] and [`Effect::ListFiles`], and is told what they found.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -104,8 +104,8 @@ pub(super) struct Attaching {
     pub(super) queued: Vec<Effect>,
     readings: BTreeMap<u64, Reading>,
     next_reading: u64,
-    /// The uploads whose requests have no id yet.
-    unsent: Vec<(RequestBody, FileId)>,
+    /// The files whose uploads have no request id yet, in the order of the requests.
+    unsent: VecDeque<FileId>,
     uploads: BTreeMap<RequestId, FileId>,
     pub(crate) listing: Listing,
 }
@@ -204,11 +204,16 @@ impl App {
             return;
         }
         let name = self.shown_composer().next_image_name(extension);
-        let is_image = true;
-        let (id, _) = self.composer_mut().insert_file(&NewFile {
+        self.attach_at_cursor(name, true, bytes);
+    }
+
+    /// Puts a chip for a file at the cursor, and uploads it.
+    fn attach_at_cursor(&mut self, name: String, is_image: bool, bytes: Vec<u8>) {
+        let file = NewFile {
             name: name.clone(),
             is_image,
-        });
+        };
+        let (id, _) = self.composer_mut().insert_file(&file);
         self.upload(id, name, bytes);
     }
 
@@ -360,28 +365,20 @@ impl App {
             return;
         }
         let name = upload_name(&file.name);
-        let is_image = file.media == Media::Image;
-        let (id, _) = self.composer_mut().insert_file(&NewFile {
-            name: name.clone(),
-            is_image,
-        });
-        self.upload(id, name, file.bytes);
+        self.attach_at_cursor(name, file.media == Media::Image, file.bytes);
     }
 
     fn upload(&mut self, id: FileId, name: String, bytes: Vec<u8>) {
+        self.attaching.unsent.push_back(id);
         let body = RequestBody::AttachmentUpload { name, bytes };
-        self.attaching.unsent.push((body.clone(), id));
         self.attaching.queued.push(Effect::Request(body));
     }
 
     /// Records the id that an upload was sent under.
     pub(super) fn upload_requested(&mut self, id: RequestId, body: &RequestBody) {
-        if !matches!(body, RequestBody::AttachmentUpload { .. }) {
-            return;
-        }
-        let unsent = &mut self.attaching.unsent;
-        if let Some(at) = unsent.iter().position(|(sent, _)| sent == body) {
-            let (_, file) = unsent.remove(at);
+        if matches!(body, RequestBody::AttachmentUpload { .. })
+            && let Some(file) = self.attaching.unsent.pop_front()
+        {
             self.attaching.uploads.insert(id, file);
         }
     }
@@ -416,12 +413,12 @@ impl App {
             .chain(self.pending_messages.composer_mut())
     }
 
-    /// Says that a message waits for a file that is on its way, if one is.
+    /// Says that what is written waits for a file that is on its way, if one is.
     pub(super) fn waits_for_upload(&mut self) -> bool {
         let Some(name) = self.shown_composer().uploading().map(one_line) else {
             return false;
         };
-        self.inform(format!("Still attaching {name}; send it again in a moment"));
+        self.inform(format!("Still attaching {name}; try again in a moment"));
         true
     }
 

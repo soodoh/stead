@@ -338,7 +338,7 @@ impl App {
         } else {
             self.composers.get_mut(id)
         };
-        if let Some(composer) = composer.filter(|_| had_files) {
+        if let Some(composer) = composer.filter(|it| had_files && it.uploading().is_none()) {
             composer.set_attachments(now);
             self.changed = true;
         }
@@ -394,7 +394,9 @@ impl App {
         } else {
             self.composers.get_mut(id)
         };
-        if let Some(composer) = composer.filter(|it| it.draft() == before) {
+        // A file that is on its way is a change here, whose chip another text would take.
+        let unchanged = |it: &&mut Composer| it.draft() == before && it.uploading().is_none();
+        if let Some(composer) = composer.filter(unchanged) {
             // The files stay until the record says otherwise.
             let files = composer.draft_attachments();
             composer.replace(&draft);

@@ -20,9 +20,12 @@ use stead_cli::clipboard::Clipped;
 use stead_cli::composer::{Composer, KeyContext, NewFile};
 use stead_cli::config::Chips;
 use stead_cli::keymap::Preset;
+use stead_client::ClientEvent;
+use stead_protocol::environment_index::{IndexChange, IndexRecord};
 use stead_protocol::request::{
     ErrorCode, FileSearchMatch, Outcome, RequestBody, RequestError, ResponseBody,
 };
+use stead_protocol::stream::{Cursor, Epoch};
 use stead_protocol::thread_log::{ContentRef, ItemId, StoredAttachment, ThreadId};
 
 type Driver = AppDriver<SteadTui>;
@@ -811,4 +814,86 @@ fn an_at_path_that_is_typed_out_attaches_its_image() {
     driver.key(KeyCode::Char(' '));
     driver.wait_for_response();
     assert_eq!(uploads(&steady), [upload("shot.png", PNG)]);
+}
+
+#[test]
+fn a_chip_that_is_yanked_after_a_send_still_has_its_file() {
+    let mut composer = Composer::new(Preset::Emacs);
+    let (id, _) = composer.insert_file(&image("a.png"));
+    assert!(composer.stored(id, png("a", "a.png")));
+    let context = KeyContext {
+        width: 60,
+        chips: &Chips::default(),
+        history: &[],
+    };
+    let control_key = |composer: &mut Composer, key| {
+        composer.handle_key(control(key), &context);
+    };
+    control_key(&mut composer, 'a');
+    control_key(&mut composer, 'k');
+    composer.insert("first");
+    composer.take();
+    control_key(&mut composer, 'y');
+    assert_eq!(composer.text(), "[Image 1]");
+    assert_eq!(names(&composer.attachments()), ["a.png"]);
+}
+
+#[test]
+fn a_draft_from_another_device_does_not_take_a_file_that_is_on_its_way() {
+    let steady = a_steady(CWD, json!({}), &[]);
+    let mut driver = open_with_clipboard(&steady, clipped_image());
+    driver.key(control('v'));
+    // The text is saved as it is here, and then another Device changes it.
+    for (seq, draft) in [(2, "[Image 1]"), (3, "from elsewhere")] {
+        driver.client_event(ClientEvent::EnvironmentIndexChange {
+            subscription_id: 1,
+            cursor: Cursor {
+                epoch: Epoch("01KCRT0000EP0CH00000000001".parse().unwrap()),
+                seq,
+            },
+            change: IndexChange::Upsert {
+                record: IndexRecord {
+                    kind: "thread".to_owned(),
+                    key: THREAD.to_owned(),
+                    value: record(CWD, json!({ "draft": draft })),
+                },
+            },
+        });
+    }
+    assert_hides(&driver, "from elsewhere");
+    driver.wait_for_response();
+    let sent = send(&mut driver, &steady);
+    assert_eq!(sent, send_with("[Image 1]", &["Image 1.png"]));
+}
+
+#[test]
+fn the_edit_of_a_pending_message_stays_open_while_a_file_is_on_its_way() {
+    let steady = a_steady(CWD, json!({}), &[]);
+    let queue = json!({
+        "messages": [
+            { "id": "q1", "text": "first", "attachments": [] },
+            { "id": "q2", "text": "second", "attachments": [] },
+        ],
+    });
+    steady.upsert_index_record("thread_queue", THREAD, queue);
+    let mut driver = open_with_clipboard(&steady, clipped_image());
+    let older = KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+    let newer = KeyEvent::new(KeyCode::Down, KeyModifiers::ALT);
+    driver.key(older);
+    driver.key(control('v'));
+    for key in [older, newer] {
+        driver.key(key);
+        assert_shows(&driver, "Still attaching Image 1.png");
+        assert_shows(&driver, "second \u{f03e} Image 1 ");
+    }
+    driver.wait_for_response();
+    driver.key(older);
+    // The edit was saved with the file, as the other one opened.
+    let edit = steady
+        .wait_for_request(|body| matches!(body, RequestBody::ThreadQueueEdit { .. }))
+        .body;
+    let RequestBody::ThreadQueueEdit { attachments, .. } = edit else {
+        unreachable!();
+    };
+    assert_eq!(attachments, Some(refs(&["Image 1.png"])));
 }

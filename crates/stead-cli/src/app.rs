@@ -1996,7 +1996,7 @@ impl App {
                 if self.awaited != Some(request_id) {
                     // The user has gone somewhere else meanwhile, and may be typing there.
                     if let Some(written) = self.new_composers.remove(&request_id) {
-                        add_before(self.composer_of(id.clone()), written);
+                        self.composer_of(id.clone()).restore_from(written);
                     }
                     if let Some(switch) = switch {
                         return self
@@ -2172,7 +2172,7 @@ impl App {
                 let mut message = error.message;
                 if !written.text().is_empty() {
                     let earlier = std::mem::replace(&mut self.kept, written);
-                    add_before(&mut self.kept, earlier);
+                    self.kept.restore_from(earlier);
                     message.push_str(" (the next new Thread gets your text)");
                 }
                 self.fail(message);
@@ -2598,7 +2598,7 @@ impl App {
                     _ => Duration::ZERO,
                 };
                 let written = self.closed_composer(thread_id);
-                add_before(&mut self.composer, written);
+                self.composer.restore_from(written);
                 self.start_composer();
                 self.thread = Some(OpenThread::new(thread_id.clone()));
                 effects.push(Effect::Subscribe(Topic::ThreadLog(thread_id.clone())));
@@ -3420,7 +3420,7 @@ impl App {
     ) -> Vec<Effect> {
         let left = self.leave_thread();
         self.stash_awaited_composer();
-        add_before(&mut self.composer, std::mem::take(&mut self.kept));
+        self.composer.restore_from(std::mem::take(&mut self.kept));
         self.left_for_new_thread = self.view.take();
         self.selection = None;
         self.set_focus(Focus::Composer);
@@ -3731,9 +3731,4 @@ fn is_quiet(body: &RequestBody) -> bool {
             // It says itself whether there is anything new.
             | RequestBody::SettingsText
     )
-}
-
-/// Puts the text of `earlier` before what `composer` has.
-fn add_before(composer: &mut Composer, earlier: Composer) {
-    composer.restore_from(earlier);
 }

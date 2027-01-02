@@ -543,6 +543,9 @@ impl App {
         match newer.clone().find(|(_, it)| self.can_change(it)) {
             Some((at, message)) => self.edit_pending(message.clone(), at),
             None => {
+                if self.waits_for_upload() {
+                    return Vec::new();
+                }
                 let effects = self.leave_edit();
                 self.set_focus(Focus::Composer);
                 effects
@@ -552,6 +555,10 @@ impl App {
 
     /// Opens a Pending message in a composer of its own, after what was done to another is saved.
     fn edit_pending(&mut self, message: PendingMessage, at: usize) -> Vec<Effect> {
+        // Leaving an edit saves it, which has to wait for its files.
+        if self.is_editing_pending() && self.waits_for_upload() {
+            return Vec::new();
+        }
         let effects = self.leave_edit();
         let Some(thread_id) = self.thread.as_ref().map(|thread| thread.id.clone()) else {
             return effects;
@@ -674,13 +681,6 @@ impl App {
     /// Goes on to something else than the edit, whose changes are saved. That doesn't cancel a
     /// message without any text left.
     fn leave_edit(&mut self) -> Vec<Effect> {
-        let edit = self.pending_messages.edit.as_ref();
-        if edit.is_some_and(|edit| edit.composer.uploading().is_some()) {
-            // A file on its way can't be saved with the message, and stays in the Draft.
-            self.put_edit_aside();
-            self.start_composer();
-            return Vec::new();
-        }
         let Some(mut edit) = self.pending_messages.edit.take() else {
             return Vec::new();
         };

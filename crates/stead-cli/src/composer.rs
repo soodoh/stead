@@ -175,7 +175,7 @@ pub struct NewFile {
 
 /// A file that a composer has.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Held {
+struct ComposerFile {
     id: FileId,
     state: FileState,
     /// Whether it goes out though no chip stands for it, as one from a client without chips.
@@ -503,7 +503,7 @@ pub struct Composer {
     column: Option<usize>,
     /// The files of its chips, and those that go out without one. A deleted chip's stays, for
     /// undo to bring it back.
-    files: Vec<Held>,
+    files: Vec<ComposerFile>,
 }
 
 impl Default for Composer {
@@ -798,7 +798,7 @@ impl Composer {
     /// The files that no chip stands for.
     pub(crate) fn loose_attachments(&self) -> impl Iterator<Item = &StoredAttachment> {
         let loose = self.files.iter().filter(|file| file.loose);
-        loose.filter_map(Held::stored)
+        loose.filter_map(ComposerFile::stored)
     }
 
     fn listed(&self, content: &Content) -> Vec<StoredAttachment> {
@@ -808,11 +808,11 @@ impl Composer {
                 ids.push(id);
             }
         }
-        let chipped = ids.iter().filter_map(|id| self.held(*id)?.stored());
+        let chipped = ids.iter().filter_map(|id| self.file(*id)?.stored());
         chipped.chain(self.loose_attachments()).cloned().collect()
     }
 
-    fn held(&self, id: FileId) -> Option<&Held> {
+    fn file(&self, id: FileId) -> Option<&ComposerFile> {
         self.files.iter().find(|file| file.id == id)
     }
 
@@ -846,7 +846,7 @@ impl Composer {
         }
         let mut taken = Vec::new();
         for attachment in attachments {
-            let is_it = |file: &&Held| {
+            let is_it = |file: &&ComposerFile| {
                 !taken.contains(&file.id)
                     && file
                         .stored()
@@ -880,7 +880,7 @@ impl Composer {
             self.written_mut().link(at, kind, id);
         }
         self.files.retain(|file| file.id != id);
-        self.files.push(Held {
+        self.files.push(ComposerFile {
             id,
             state: FileState::Stored(attachment),
             loose,
@@ -916,7 +916,7 @@ impl Composer {
     /// How many files go out with the text, or will once they are stored.
     pub fn file_count(&self) -> usize {
         let on_the_way = self.content.chips.iter().filter(|chip| {
-            let file = chip.file.and_then(|id| self.held(id));
+            let file = chip.file.and_then(|id| self.file(id));
             file.is_some_and(|file| file.stored().is_none())
         });
         self.attachments().len() + on_the_way.count()
@@ -925,7 +925,7 @@ impl Composer {
     /// The name of a file in the text that Steady doesn't have yet.
     pub fn uploading(&self) -> Option<&str> {
         let mut chips = self.content.chips.iter().filter_map(|chip| chip.file);
-        chips.find_map(|id| match &self.held(id)?.state {
+        chips.find_map(|id| match &self.file(id)?.state {
             FileState::Uploading(name) => Some(name.as_str()),
             FileState::Stored(_) => None,
         })
@@ -990,11 +990,7 @@ impl Composer {
             }
             (label, ChipKind::File)
         };
-        self.files.push(Held {
-            id,
-            state: FileState::Uploading(file.name.clone()),
-            loose: false,
-        });
+        self.await_upload(id, &file.name);
         let chip = Placed {
             at: 0..label.len(),
             kind,
@@ -1009,16 +1005,21 @@ impl Composer {
 
     /// Has the chip that starts at `at` stand for a file that is on its way.
     pub fn attach_to_chip(&mut self, at: usize, name: &str) -> Option<FileId> {
-        let chip = self.content.chips.iter_mut();
-        let chip = { chip }.find(|chip| chip.at.start == at && chip.file.is_none())?;
+        let mut chips = self.content.chips.iter_mut();
+        let chip = chips.find(|chip| chip.at.start == at && chip.file.is_none())?;
         let id = FileId::next();
         chip.file = Some(id);
-        self.files.push(Held {
+        self.await_upload(id, name);
+        Some(id)
+    }
+
+    /// Takes the file `id`, which is on its way.
+    fn await_upload(&mut self, id: FileId, name: &str) {
+        self.files.push(ComposerFile {
             id,
             state: FileState::Uploading(name.to_owned()),
             loose: false,
         });
-        Some(id)
     }
 
     /// Takes it that Steady stored the file `id`. Returns whether it is one of these.
@@ -1038,6 +1039,7 @@ impl Composer {
         for (content, _) in self.undo.iter_mut().chain(&mut self.redo) {
             content.unlink(|it| it == id);
         }
+        self.killed.unlink(|it| it == id);
         let mut chips = self.content.chips.iter();
         let label = chips.find(|chip| chip.file == Some(id));
         let label = label.map(|chip| chip.at.clone());
@@ -1059,7 +1061,7 @@ impl Composer {
     pub fn file_at(&self, at: usize) -> Option<&StoredAttachment> {
         let mut chips = self.content.chips.iter();
         let chip = chips.find(|chip| chip.at.contains(&at))?;
-        self.held(chip.file?)?.stored()
+        self.file(chip.file?)?.stored()
     }
 
     /// Puts `text` in the place of what is there, which can be undone.
@@ -1192,8 +1194,11 @@ impl Composer {
         self.cursor = 0;
         self.undo.clear();
         self.redo.clear();
-        // Without their chips, only the files that never had one stay.
-        self.files.retain(|file| file.loose);
+        // Without their chips, only the files that never had one stay, and those of what was
+        // killed, which `C-y` puts back.
+        let killed = &self.killed.chips;
+        self.files
+            .retain(|file| file.loose || killed.iter().any(|chip| chip.file == Some(file.id)));
         std::mem::take(&mut self.content).text
     }
 
@@ -1691,7 +1696,7 @@ impl Composer {
     }
 }
 
-impl Held {
+impl ComposerFile {
     fn stored(&self) -> Option<&StoredAttachment> {
         match &self.state {
             FileState::Stored(attachment) => Some(attachment),

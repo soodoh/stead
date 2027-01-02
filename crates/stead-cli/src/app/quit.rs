@@ -54,8 +54,8 @@ impl App {
             CancelStep::Interrupt => return self.interrupt().into_iter().collect(),
             CancelStep::ClearComposer => {
                 let composer = self.composer_mut();
-                // Unlike what was sent, the text can be brought back with `u`. The files stay
-                // until the next press.
+                // Unlike what was sent, the text can be brought back with `u`, with the files of
+                // its chips. Files without one stay until the next press.
                 if composer.text().is_empty() {
                     composer.take_attachments();
                 } else {
