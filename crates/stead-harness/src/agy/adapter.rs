@@ -848,6 +848,11 @@ struct StoppedNestedRun {
     /// the current epoch's stop when a starter sends a pre-stop message.
     #[serde(default)]
     stop_watermark: Option<usize>,
+    /// Causal root-send watermark of the starter `send_message` that began this run, when known.
+    /// Tells a run of an earlier epoch from one that a later pre-stop `send_message` begins while
+    /// the stop between them has not been reached (`stop_watermark` is still `None`).
+    #[serde(default)]
+    run_watermark: Option<usize>,
 }
 
 impl StoppedNestedRun {
@@ -858,6 +863,7 @@ impl StoppedNestedRun {
             from_idle_starter_send: false,
             post_clear: false,
             stop_watermark: None,
+            run_watermark: None,
         }
     }
 
@@ -868,6 +874,7 @@ impl StoppedNestedRun {
             from_idle_starter_send: false,
             post_clear: false,
             stop_watermark: None,
+            run_watermark: None,
         }
     }
 
@@ -878,6 +885,7 @@ impl StoppedNestedRun {
             from_idle_starter_send: false,
             post_clear: false,
             stop_watermark: None,
+            run_watermark: None,
         }
     }
 
@@ -895,6 +903,7 @@ impl StoppedNestedRun {
             from_idle_starter_send: false,
             post_clear: false,
             stop_watermark: None,
+            run_watermark: None,
         }
     }
 
@@ -1311,7 +1320,17 @@ impl ChildPollState {
             Some(&prev) => prev.min(cur_w),
             None => cur_w,
         };
-        prior_w > 0 && self.is_ahead_of_parent(id, prior_w)
+        if prior_w > 0 && self.is_ahead_of_parent(id, prior_w) {
+            return true;
+        }
+        // The run that is tracked for `id` can already be one from after that message.
+        cur_w > 0
+            && self.running_nested.contains(id)
+            && self
+                .watermarks
+                .running_nested_watermarks
+                .get(id)
+                .is_some_and(|&w| self.is_ahead_of_parent(id, w))
     }
 
     /// Whether `id`'s clear at root-send epoch `epoch` came from this poll's
@@ -1580,16 +1599,148 @@ impl ChildPollState {
         id: &NativeSessionId,
         new_watermark: Option<usize>,
     ) {
-        if !self.running_nested.contains(id) && !self.transcript_running.contains(id) {
+        let running_w = self
+            .running_nested
+            .contains(id)
+            .then(|| self.watermarks.running_nested_watermarks.get(id))
+            .flatten();
+        let prev_w = if let Some(&running_w) = running_w {
+            running_w
+        } else if self.running_nested.contains(id) || self.transcript_running.contains(id) {
+            let prescanned_from = self.scratch.prescanned_clear_watermarks.get(id).copied();
+            prescanned_from.unwrap_or_else(|| self.current_watermark_for(id))
+        } else if let Some(stopped_w) = self.untold_stopped_run_watermark(id) {
+            stopped_w
+        } else {
             return;
-        }
-        let prev_w = self.current_watermark_for(id);
-        if new_watermark.is_none_or(|w| prev_w < w) {
+        };
+        // A stop between the two that `Parent` already reached settles the earlier run by itself.
+        let is_settled_by_reached_stop = |w: usize| {
+            self.confirmed_stop_watermarks(id)
+                .range(prev_w..w)
+                .next()
+                .is_some()
+        };
+        if new_watermark.is_none_or(|w| prev_w < w && !is_settled_by_reached_stop(w)) {
             self.watermarks
                 .pre_run_watermarks
                 .entry(id.clone())
                 .or_insert(prev_w);
         }
+    }
+
+    /// Whether `id`'s tracked stopped run ended before its starter's pre-stop `send_message` at
+    /// `watermark`, so that the message begins another run. Without a reached or known stop between
+    /// the two, they can be one run: then only a run that Steady wasn't told of is set aside (see
+    /// [`untold_stopped_run_watermark`](Self::untold_stopped_run_watermark)).
+    fn is_stopped_run_from_earlier_epoch(&self, id: &NativeSessionId, watermark: usize) -> bool {
+        let Some(run) = self.stopped_nested_runs.get(id) else {
+            return false;
+        };
+        if let Some(stop_w) = run.stop_watermark {
+            return stop_w < watermark;
+        }
+        if self
+            .watermarks
+            .pre_run_watermarks
+            .get(id)
+            .is_some_and(|&pre_w| pre_w < watermark)
+        {
+            return true;
+        }
+        let is_untold = self.answered_since_told.contains(id);
+        // A run that only the session's own agent began is from what `Parent` has read, or from a
+        // live message whose run Steady was told is stopped.
+        let run_watermark = run.run_watermark.or_else(|| {
+            (!run.is_awaited && !run.post_clear && (run.balance > 0 || !is_untold))
+                .then(|| self.parent_sends_for(id))
+        });
+        run_watermark.is_some_and(|run_w| {
+            run_w < watermark && (is_untold || self.has_known_stop_between(id, run_w, watermark))
+        })
+    }
+
+    /// Whether a stop of `id` is known at a root-send epoch in `from..to`, which a message to `id`
+    /// at epoch `to` has passed.
+    fn has_known_stop_between(&self, id: &NativeSessionId, from: usize, to: usize) -> bool {
+        if self
+            .confirmed_stop_watermarks(id)
+            .range(from..to)
+            .next()
+            .is_some()
+        {
+            return true;
+        }
+        let after = self.unread_live_stops_at_or_after(id, from).len();
+        if after > self.unread_live_stops_at_or_after(id, to).len() {
+            return true;
+        }
+        let live_resumes = self.unread_live_resumes_above(id);
+        let total = to.max(self.parent_sends_for(id) + live_resumes);
+        !self.popped_interrupts.is_empty() && (from..to).contains(&(total - live_resumes))
+    }
+
+    /// How many unread live steps message `id`'s top-level ancestor.
+    fn unread_live_resumes_above(&self, id: &NativeSessionId) -> usize {
+        top_level_ancestor(id, &self.subagent_parents).map_or(0, |top| {
+            self.unread_live
+                .iter()
+                .filter(|step| step.resumes(top))
+                .count()
+        })
+    }
+
+    /// Removes the run of `id` in `running_nested` if a stop that `Parent` already reached ended it
+    /// before its starter's message at `watermark`, returning whether there was one. The starter's
+    /// transcript can have shown its own resume before `Parent` reached that stop, and then
+    /// [`cross_stop_watermark_for_children`](Self::cross_stop_watermark_for_children) missed it.
+    fn take_running_before_reached_stop(&mut self, id: &NativeSessionId, watermark: usize) -> bool {
+        let is_stopped = self.running_nested.contains(id)
+            && self
+                .watermarks
+                .running_nested_watermarks
+                .get(id)
+                .is_some_and(|&run_w| {
+                    run_w < watermark
+                        && self
+                            .confirmed_stop_watermarks(id)
+                            .range(run_w..watermark)
+                            .next()
+                            .is_some()
+                });
+        if is_stopped {
+            self.remove_running_nested(id);
+            self.watermarks.pre_run_watermarks.remove(id);
+        }
+        is_stopped
+    }
+
+    /// Takes over telling Steady that `id`'s unanswered run stopped, if `Parent` reached its stop
+    /// before its starter's message at `watermark` and nothing told Steady yet, returning whether
+    /// it did.
+    fn take_untold_reached_stop(&mut self, id: &NativeSessionId, watermark: usize) -> bool {
+        let is_untold = self.answered_since_told.contains(id)
+            && self.stopped_nested_runs.get(id).is_some_and(|run| {
+                run.balance > 0 && run.stop_watermark.is_some_and(|stop_w| stop_w < watermark)
+            });
+        if is_untold {
+            self.answered_since_told.remove(id);
+            let stops = self.unread_live_stops_at_or_after(id, watermark);
+            self.forget_replaced_stops(id, &stops);
+        }
+        is_untold
+    }
+
+    /// Causal watermark of `id`'s unanswered pre-stop run whose stop Steady has not been told of and
+    /// that `Parent` has not reached yet, when known.
+    fn untold_stopped_run_watermark(&self, id: &NativeSessionId) -> Option<usize> {
+        let run = self.stopped_nested_runs.get(id)?;
+        (self.stopped_nested.contains(id)
+            && self.answered_since_told.contains(id)
+            && run.balance > 0
+            && run.stop_watermark.is_none())
+        .then_some(run.run_watermark)
+        .flatten()
     }
 
     /// Whether nested `conversation` has received `starter_sends_needed` `send_message`s from its
@@ -1609,18 +1760,35 @@ impl ChildPollState {
                     .unwrap_or(0)
     }
 
+    /// Whether a start or message of `id`, which `conversation` made or got after
+    /// `starter_sends_needed` messages from its starter, depends on one that the starter's
+    /// transcript has not shown yet. A `pre_stop` one matters only while the stop is unread: it can
+    /// still come after an earlier stop.
+    fn should_note_unresolved_dep(
+        &self,
+        conversation: &NativeSessionId,
+        id: &NativeSessionId,
+        starter_sends_needed: usize,
+        is_pre_stop: bool,
+    ) -> bool {
+        self.has_unresolved_starter_send(conversation, starter_sends_needed)
+            && (!is_pre_stop || self.has_pending_live_stop(id))
+    }
+
     /// Records an unresolved clear dependency when a nested conversation reads an incoming
     /// `send_message` from its starter before that starter's transcript has flushed it.
     fn note_incoming_starter_message(
         &mut self,
         conversation: &NativeSessionId,
-        starter: &NativeSessionId,
         starter_sends_needed: usize,
-        stopped_in_poll: &BTreeSet<NativeSessionId>,
+        is_pre_stop: bool,
     ) {
-        if self.is_pre_stop(starter, conversation, stopped_in_poll)
-            || !self.has_unresolved_starter_send(conversation, starter_sends_needed)
-        {
+        if !self.should_note_unresolved_dep(
+            conversation,
+            conversation,
+            starter_sends_needed,
+            is_pre_stop,
+        ) {
             return;
         }
         self.note_pre_run_watermark_if_active(conversation, None);
@@ -1632,6 +1800,30 @@ impl ChildPollState {
                 child_delivery: None,
             },
         );
+    }
+
+    /// Records the clear watermark of `id` for a start or `send_message` that its starter made at
+    /// `watermark`, keeping any active earlier run in `pre_run_watermarks`. When the call is
+    /// `pre_stop` and no unread live stop covers it, the latest popped interrupt does.
+    fn note_clear_watermark_from_starter(
+        &mut self,
+        id: &NativeSessionId,
+        watermark: usize,
+        is_pre_stop: bool,
+    ) {
+        if watermark == 0 || !self.is_ahead_of_parent(id, watermark) {
+            return;
+        }
+        self.note_pre_run_watermark_if_active(id, Some(watermark));
+        self.note_clear_watermark(id, watermark);
+        if !is_pre_stop || !self.unread_live_stops_at_or_after(id, watermark).is_empty() {
+            return;
+        }
+        if self.parent_sends_for(id) + self.unread_live_resumes_above(id) < watermark
+            && let Some(popped) = self.popped_interrupts.back_mut()
+        {
+            popped.re_cut_off_watermark.insert(id.clone());
+        }
     }
 
     /// Records watermark and unresolved-dependency accounting for a completed `send_message` from
@@ -1651,33 +1843,8 @@ impl ChildPollState {
             .and_modify(|c| *c = (*c).max(delivery_idx))
             .or_insert(delivery_idx);
         self.record_delivery_watermark(recipient, delivery_idx, current_watermark);
-        if is_pre_stop {
-            if current_watermark > 0 && self.is_ahead_of_parent(recipient, current_watermark) {
-                self.note_pre_run_watermark_if_active(recipient, Some(current_watermark));
-                self.note_clear_watermark(recipient, current_watermark);
-                let total_live_resumes = top_level_ancestor(recipient, &self.subagent_parents)
-                    .map_or(0, |top| {
-                        self.unread_live
-                            .iter()
-                            .filter(|step| step.resumes(top))
-                            .count()
-                    });
-                if self
-                    .unread_live_stops_at_or_after(recipient, current_watermark)
-                    .is_empty()
-                    && self.parent_sends_for(recipient) + total_live_resumes < current_watermark
-                    && let Some(popped) = self.popped_interrupts.back_mut()
-                {
-                    popped.re_cut_off_watermark.insert(recipient.clone());
-                }
-            }
-            return;
-        }
-        if current_watermark > 0 && self.is_ahead_of_parent(recipient, current_watermark) {
-            self.note_pre_run_watermark_if_active(recipient, Some(current_watermark));
-            self.note_clear_watermark(recipient, current_watermark);
-        }
-        if self.has_unresolved_starter_send(sender, starter_sends_needed) {
+        self.note_clear_watermark_from_starter(recipient, current_watermark, is_pre_stop);
+        if self.should_note_unresolved_dep(sender, recipient, starter_sends_needed, is_pre_stop) {
             self.note_pre_run_watermark_if_active(recipient, None);
             self.watermarks.unresolved_clear_deps.insert(
                 recipient.clone(),
@@ -1701,16 +1868,13 @@ impl ChildPollState {
         is_pre_stop: bool,
     ) {
         self.record_delivery_watermark(id, 0, current_watermark);
-        if is_pre_stop {
-            return;
-        }
         if current_watermark > 0 && self.is_ahead_of_parent(id, current_watermark) {
             self.watermarks
                 .start_watermarks
                 .insert(id.clone(), current_watermark);
-            self.note_clear_watermark(id, current_watermark);
         }
-        if self.has_unresolved_starter_send(conversation, starter_sends_needed) {
+        self.note_clear_watermark_from_starter(id, current_watermark, is_pre_stop);
+        if self.should_note_unresolved_dep(conversation, id, starter_sends_needed, is_pre_stop) {
             let dep = StarterDep {
                 ancestor: conversation.clone(),
                 delivery: starter_sends_needed,
@@ -1857,6 +2021,17 @@ impl ChildPollState {
     fn preserve_watermarked_descendant(&mut self, id: &NativeSessionId) {
         self.scratch.note_resumed(id);
         if self.has_pre_interrupt_run(id) {
+            let clear_w = self.current_watermark_for(id);
+            let is_earlier = self.is_stopped_run_from_earlier_epoch(id, clear_w);
+            let sends = self.parent_sends_for(id);
+            if let Some(run) = self.stopped_nested_runs.get_mut(id).filter(|_| is_earlier) {
+                run.balance = 0;
+                run.is_awaited = false;
+                run.stop_watermark = Some(sends);
+                self.answered_since_told.remove(id);
+            }
+            self.transcript_running.remove(id);
+            self.resumed_nested.remove(id);
             self.watermarks.pre_run_watermarks.remove(id);
             self.queue_pre_interrupt_stopped(id.clone());
         }
@@ -2039,13 +2214,37 @@ impl ChildPollState {
             self.watermarks.unresolved_clear_deps.remove(&id);
             if let Some(delivery) = child_delivery {
                 self.record_delivery_watermark(&id, delivery, w);
+            } else {
+                // Only `id` itself has shown this message. Its starter's transcript is walked later
+                // in this poll, so what is tracked for `id` is still from before it.
+                let prev = self
+                    .watermarks
+                    .clear_watermarks
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(0);
+                self.scratch
+                    .prescanned_clear_watermarks
+                    .entry(id.clone())
+                    .or_insert(prev);
             }
-            if self.running_nested.contains(&id) {
+            let running_w = self.running_nested.contains(&id).then(|| {
                 self.watermarks
                     .running_nested_watermarks
                     .entry(id.clone())
-                    .and_modify(|cur| *cur = (*cur).max(w))
-                    .or_insert(w);
+                    .or_insert(w)
+            });
+            if let Some(running_w) = running_w
+                && *running_w < w
+                && (child_delivery.is_some())
+            {
+                let earlier_w = std::mem::replace(running_w, w);
+                if self.is_ahead_of_parent(&id, w) {
+                    self.watermarks
+                        .pre_run_watermarks
+                        .entry(id.clone())
+                        .or_insert(earlier_w);
+                }
             }
             if let Some(held) = self.watermarks.held_answers_before_parent_send.get_mut(&id) {
                 held.watermark = Some(w);
@@ -2166,9 +2365,11 @@ impl ChildPollState {
     /// Stamps `StoppedNestedRun::stop_watermark` when a transcript-only stop ends a pre-stop
     /// parent-resumed run of an already-`stopped_nested` descendant.
     fn stamp_parent_stop_for_stopped_nested(&mut self, id: &NativeSessionId, sends: usize) {
-        if self.stopped_nested.contains(id)
-            && self.transcript_running.remove(id)
-            && let Some(run) = self.stopped_nested_runs.get_mut(id)
+        if !self.stopped_nested.contains(id) || !self.transcript_running.remove(id) {
+            return;
+        }
+        self.watermarks.pre_run_watermarks.remove(id);
+        if let Some(run) = self.stopped_nested_runs.get_mut(id)
             && run.stop_watermark.is_none()
         {
             run.stop_watermark = Some(sends);
@@ -2209,6 +2410,23 @@ impl ChildPollState {
             .get(top)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// Watermark of the stop that ends the run of `id` in `running_nested` when `Parent` reaches a
+    /// stop: an already confirmed one that the run's starter has yet to cross, if its watermark
+    /// shows that it began before that, or else the stop just reached.
+    fn stop_watermark_of_running(&self, id: &NativeSessionId) -> usize {
+        let sends = self.parent_sends_for(id);
+        self.watermarks
+            .running_nested_watermarks
+            .get(id)
+            .and_then(|&run_w| {
+                self.confirmed_stop_watermarks(id)
+                    .range(run_w..)
+                    .next()
+                    .copied()
+            })
+            .map_or(sends, |stop_w| stop_w.min(sends))
     }
 
     /// Returns the earliest confirmed `Parent`-transcript stop watermark at or after
@@ -2362,19 +2580,24 @@ impl ChildPollState {
                 }
                 continue;
             }
+            // Its own starter's transcript orders the stop of a deeper descendant with its answers, so
+            // leave that stop to the crossing there.
+            if self.subagent_parents.get(&desc) != Some(conversation) {
+                continue;
+            }
             let has_epoch_parent_stop =
                 has_stopped_event_at_or_before(out.deferred_finished, &desc, max_crossed_stop);
-            let took_killed = take_killed_descendant_at_or_before(
+            let took_queued = take_queued_stop_at_or_before(
                 out.killed_descendants,
                 out.killed_descendant_watermarks,
-                &desc,
-                max_crossed_stop,
-            );
-            let took_deferred = take_first_stopped_event_at_or_before(
                 out.deferred_finished,
                 &desc,
                 max_crossed_stop,
             );
+            if stopped_from_crossed_epoch && self.answered_since_told.contains(&desc) {
+                let stops = self.unread_live_stops_at_or_after(&desc, max_crossed_stop + 1);
+                self.forget_replaced_stops(&desc, &stops);
+            }
             let messaged_unanswered = self
                 .scratch
                 .messaged_with_start
@@ -2395,8 +2618,7 @@ impl ChildPollState {
                     .stopped_nested_runs
                     .get(&desc)
                     .is_some_and(|run| run.balance > 0);
-                took_killed
-                    || took_deferred
+                took_queued
                     || (self.answered_since_told.remove(&desc)
                         && has_unanswered
                         && !has_epoch_parent_stop)
@@ -2506,13 +2728,14 @@ impl ChildPollState {
                 .popped_interrupts
                 .iter()
                 .any(|popped| popped.re_cut_off_watermark.contains(&id))
-                || (reached_latest && !self.popped_interrupts.is_empty() && !has_unresolved_clear);
+                || (!self.popped_interrupts.is_empty() && !has_unresolved_clear);
             let was_cut_off = self.cut_off_nested.remove(&id) | self.interrupted_nested.remove(&id);
             self.cut_off_awaiting_ancestor_resume.remove(&id);
             if re_interrupted {
                 self.insert_cut_off_nested(id.clone());
                 self.interrupted_nested.insert(id.clone());
-                if !self.running_nested.contains(&id)
+                if reached_latest
+                    && !self.running_nested.contains(&id)
                     && !self.has_active_stopped_nested_run(&id)
                     && !self.is_told_later_before_clear(&id)
                 {
@@ -2528,13 +2751,36 @@ impl ChildPollState {
         }
     }
 
+    /// Whether an answer of `id` read in `conversation` at `watermark` comes before every pending
+    /// later message to `id`, so that it ends the earlier run rather than one of theirs.
+    fn is_answer_before_pending_clears(
+        &self,
+        conversation: &NativeSessionId,
+        id: &NativeSessionId,
+        starter_sends_needed: usize,
+        watermark: usize,
+    ) -> bool {
+        !self.has_unresolved_starter_send(conversation, starter_sends_needed)
+            && self
+                .watermarks
+                .clear_watermark_epochs
+                .get(id)
+                .and_then(BTreeSet::first)
+                .is_some_and(|&first| watermark < first)
+    }
+
     /// Whether a nested `Completed` answer for `id` must wait for `Parent` to settle a possible
     /// pre-interrupt run before being emitted.
     fn should_hold_post_watermark_answer(&self, id: &NativeSessionId) -> bool {
         let has_pending_clear = self.cleared_after_parent_sends(id)
             || self.watermarks.unresolved_clear_deps.contains_key(id);
-        if !has_pending_clear
-            || self.started_after_parent_sends(id)
+        if !has_pending_clear {
+            return false;
+        }
+        if self.watermarks.pre_run_watermarks.contains_key(id) {
+            return true;
+        }
+        if self.started_after_parent_sends(id)
             || self.watermarks.unresolved_start_deps.contains_key(id)
         {
             return false;
@@ -2558,7 +2804,7 @@ impl ChildPollState {
                 pre_clear_told_stop = true;
             }
         }
-        if self.has_pre_interrupt_run(id) || has_unsettled_pre_clear_live_resume {
+        if has_unsettled_pre_clear_live_resume {
             return true;
         }
         let pre_clear_covers_clear = !self.watermarks.unresolved_clear_deps.contains_key(id)
@@ -2669,6 +2915,7 @@ impl ChildPollState {
                             from_idle_starter_send: false,
                             post_clear: false,
                             stop_watermark: None,
+                            run_watermark: None,
                         }
                     };
                     let run = self
@@ -2856,6 +3103,23 @@ impl ChildPollState {
             && (self.last_cleared_cut_off(&id).is_some()
                 || (self.pending_cleared_cut_off_nested.contains(&id)
                     && self.cut_off_nested.contains(&id)));
+        // An earlier poll already read a later epoch's start or message of `id` from its starter,
+        // so everything tracked for `id` belongs to that epoch. Only the stop of this one can
+        // settle this run, and only while Steady hasn't been told how the later run ended: a late
+        // `Stopped` must not replace its answer.
+        if nested && self.cleared_after_parent_sends_from_prior_poll(&id) {
+            if self.has_unreported_run(&id) {
+                let parent_sends = self.parent_sends_for(&id);
+                self.watermarks
+                    .pre_run_watermarks
+                    .entry(id)
+                    .or_insert(parent_sends);
+                return;
+            }
+            if !superseded_by_later_clear {
+                return;
+            }
+        }
         if superseded_by_later_clear
             && (!self.interrupted_nested.contains(&id)
                 || self.has_pending_live_stop_before_clear(&id)
@@ -2863,17 +3127,6 @@ impl ChildPollState {
                 || self.has_post_clear_nested_run(&id)
                 || self.has_later_clear_and_stop(&id))
         {
-            if self.cleared_after_parent_sends_from_prior_poll(&id)
-                && self.running_nested.contains(&id)
-                && !self.has_later_clear_and_stop(&id)
-                && !self.has_post_clear_nested_run(&id)
-            {
-                let parent_sends = self.parent_sends_for(&id);
-                self.watermarks
-                    .pre_run_watermarks
-                    .entry(id)
-                    .or_insert(parent_sends);
-            }
             return;
         }
         if nested && let Some(starter) = self.subagent_parents.get(&id) {
@@ -2991,6 +3244,7 @@ impl ChildPollState {
                     from_idle_starter_send: false,
                     post_clear: false,
                     stop_watermark: None,
+                    run_watermark: None,
                 }
             };
             if !was_stopped && !self.is_told_later_before_clear(&id) {
@@ -3029,6 +3283,20 @@ impl ChildPollState {
             }
             self.transcript_running.insert(id);
         }
+    }
+
+    /// Whether the run that is tracked for nested `id` still works, was stopped without an answer,
+    /// or has an answer that is held back.
+    fn has_unreported_run(&self, id: &NativeSessionId) -> bool {
+        self.running_nested.contains(id)
+            || self
+                .watermarks
+                .held_answers_before_parent_send
+                .contains_key(id)
+            || self
+                .stopped_nested_runs
+                .get(id)
+                .is_some_and(|run| run.balance > 0)
     }
 
     /// Whether a `kill` of the parent named `id` or one that it descends from.
@@ -3297,44 +3565,43 @@ impl ChildPollState {
     /// consumed, queuing `pre_interrupt_stopped` for any descendant not already told or overridden
     /// by `popped`.
     fn settle_pre_run_watermarks_for_popped(&mut self, popped: &PoppedInterrupt) {
-        let targets: Vec<NativeSessionId> = self
-            .watermarks
-            .pre_run_watermarks
-            .keys()
-            .filter(|id| {
-                !popped.re_cut_off_watermark.contains(*id)
-                    && self.has_pre_interrupt_run(id)
-                    && self.cleared_after_parent_sends_from_prior_poll(id)
-            })
-            .cloned()
-            .collect();
-        for id in targets {
-            if popped.stopped_nested.contains(&id) {
-                self.watermarks.pre_run_watermarks.remove(&id);
-            } else {
-                self.preserve_watermarked_descendant(&id);
-            }
-        }
+        self.settle_pre_run_watermarks(
+            |_, id| !popped.re_cut_off_watermark.contains(id),
+            |id| popped.stopped_nested.contains(id),
+        );
     }
 
     /// Settles pre-interrupt runs tracked in `pre_run_watermarks` when an unpopped live stop
     /// `step` is reached in `Parent`'s transcript (`!popping_interrupt`).
     fn settle_pre_run_watermarks_for_live_stop(&mut self, step: &LiveStep) {
-        let parents = &self.subagent_parents;
+        self.settle_pre_run_watermarks(
+            |this, id| {
+                step.ends(id, &this.subagent_parents) && !step.re_cut_off_watermark.contains(id)
+            },
+            |id| step.is_told(id),
+        );
+    }
+
+    /// Settles the pre-interrupt runs in `pre_run_watermarks` that `is_ended` accepts, queuing a
+    /// `Stopped` in `pre_interrupt_stopped` for each one that Steady wasn't told of.
+    fn settle_pre_run_watermarks(
+        &mut self,
+        is_ended: impl Fn(&Self, &NativeSessionId) -> bool,
+        is_told: impl Fn(&NativeSessionId) -> bool,
+    ) {
         let targets: Vec<NativeSessionId> = self
             .watermarks
             .pre_run_watermarks
             .keys()
             .filter(|id| {
-                step.ends(id, parents)
-                    && !step.re_cut_off_watermark.contains(*id)
+                is_ended(self, id)
                     && self.has_pre_interrupt_run(id)
                     && self.cleared_after_parent_sends_from_prior_poll(id)
             })
             .cloned()
             .collect();
         for id in targets {
-            if step.is_told(&id) {
+            if is_told(&id) {
                 self.watermarks.pre_run_watermarks.remove(&id);
             } else {
                 self.preserve_watermarked_descendant(&id);
@@ -4099,11 +4366,12 @@ impl ChildPollState {
                 .cloned()
                 .collect();
             for desc in &starter_running {
+                let stop_watermark = self.stop_watermark_of_running(desc);
                 self.remove_running_nested(desc);
                 self.watermarks.pre_run_watermarks.remove(desc);
                 if !self.scratch.messaged_with_start.contains_key(desc) {
                     let mut run = StoppedNestedRun::running_in_starter();
-                    run.stop_watermark = Some(self.parent_sends_for(&id));
+                    run.stop_watermark = Some(stop_watermark);
                     self.stopped_nested_runs.insert(desc.clone(), run);
                     self.fold_unawaited_nested_into_stop(desc, true);
                 }
@@ -4362,12 +4630,11 @@ impl ChildPollState {
                     && !self.started_after_parent_sends(id)
                     && !self.cleared_after_parent_sends_from_prior_poll(id)
                     && !self.watermarks.unresolved_start_deps.contains_key(*id)
-                    && !self.watermarks.unresolved_clear_deps.contains_key(*id)
-                    && self
-                        .watermarks
-                        .running_nested_watermarks
-                        .get(*id)
-                        .is_none_or(|&w| !self.is_ahead_of_parent(id, w))
+                    && match self.watermarks.running_nested_watermarks.get(*id) {
+                        // An unresolved message can only begin a later run than this one.
+                        Some(&w) => !self.is_ahead_of_parent(id, w),
+                        None => !self.watermarks.unresolved_clear_deps.contains_key(*id),
+                    }
             })
             .cloned()
             .collect();
@@ -4376,12 +4643,12 @@ impl ChildPollState {
         }
         let mut settled = Vec::new();
         for desc in starter_running {
+            let stop_watermark = self.stop_watermark_of_running(&desc);
             self.remove_running_nested(&desc);
             self.watermarks.pre_run_watermarks.remove(&desc);
             let mut run = StoppedNestedRun::running_in_starter();
             if stamp_watermark {
-                run.stop_watermark = top_level_ancestor(&desc, &self.subagent_parents)
-                    .map(|top| self.parent_sends_for(top));
+                run.stop_watermark = Some(stop_watermark);
             } else if let Some(popped) = self.popped_interrupts.front_mut() {
                 popped.stopped_nested.insert(desc.clone());
             }
@@ -4642,6 +4909,10 @@ impl ChildPollState {
             })
             .cloned()
             .collect();
+        let stop_watermarks: Vec<usize> = starter_running
+            .iter()
+            .map(|id| self.stop_watermark_of_running(id))
+            .collect();
         for id in &starter_running {
             self.remove_running_nested(id);
             self.watermarks.pre_run_watermarks.remove(id);
@@ -4674,10 +4945,9 @@ impl ChildPollState {
             }
         }
         let mut settled = Vec::new();
-        for desc in starter_running {
+        for (desc, stop_watermark) in starter_running.into_iter().zip(stop_watermarks) {
             let mut run = StoppedNestedRun::running_in_starter();
-            run.stop_watermark = top_level_ancestor(&desc, &self.subagent_parents)
-                .map(|top| self.parent_sends_for(top));
+            run.stop_watermark = Some(stop_watermark);
             let emitted = self.settle_or_defer_nested_stop(desc.clone(), run, &mut settled);
             self.fold_unawaited_nested_into_stop(&desc, emitted);
         }
@@ -4785,13 +5055,8 @@ impl ChildPollState {
             ctx.starter_sends_needed,
             ctx.current_watermark,
         );
-        let parent_pending_clear = self.pending_cleared_cut_off_nested.contains(conversation)
-            && !starter_clear_from_later_epoch
-            && !ctx.unread_stops_at_or_after.iter().any(|&idx| {
-                !self.unread_live[idx]
-                    .re_cut_off_pending_clear
-                    .contains(conversation)
-            });
+        let parent_pending_clear = !starter_clear_from_later_epoch
+            && self.has_pending_clear_through(conversation, ctx.unread_stops_at_or_after);
         let is_pre_stop = self.is_pre_stop(conversation, id, ctx.stopped_in_poll);
         let can_propagate_starter_clear = ctx.behind_stop_watermark.is_none()
             && !ctx.behind_popped_interrupt
@@ -4827,7 +5092,8 @@ impl ChildPollState {
                     || self.is_stopped_or_under(conversation, ctx.stopped_by_child)
                     || self.is_stopped_or_under(conversation, &self.cut_off_nested)
                     || self.is_stopped_or_under(conversation, &self.stopped_while_idle);
-                let cut_off_by_popped_interrupt = !self.popped_interrupts.is_empty()
+                let cut_off_by_popped_interrupt = ctx.behind_stop_watermark.is_none()
+                    && !self.popped_interrupts.is_empty()
                     && !self.popped_interrupt_awaiting_boundary
                     && !self.is_stopped_or_under(conversation, ctx.stopped_by_child)
                     && !self.is_killed_or_under(id)
@@ -4917,6 +5183,30 @@ impl ChildPollState {
             })
             .cloned()
             .collect()
+    }
+
+    /// Lifts an earlier, already reached cut-off of `recipient` for a pre-stop `send_message` from
+    /// its running `sender` at `watermark`, when the stop after it is still in `unread_live`. That
+    /// stop cuts `recipient` off again once `Parent` reaches it, but a root `send_message` between
+    /// the two starts a run.
+    fn clear_cut_off_before_unread_stop(
+        &mut self,
+        sender: &NativeSessionId,
+        recipient: &NativeSessionId,
+        watermark: usize,
+    ) {
+        if !self.cut_off_nested.contains(recipient)
+            || !self.has_pending_live_stop(recipient)
+            || self.is_ahead_of_parent(recipient, watermark)
+            || self.is_stopped_or_under(sender, &self.stopped_subagents)
+            || self.is_stopped_or_under(sender, &self.cut_off_nested)
+        {
+            return;
+        }
+        self.mark_pending_live_cut_off(recipient);
+        self.cut_off_nested.remove(recipient);
+        self.interrupted_nested.remove(recipient);
+        self.cut_off_awaiting_ancestor_resume.remove(recipient);
     }
 
     /// Marks `id` as cut off in the transcripts and awaiting a parent-transcript ancestor resume.
@@ -5031,6 +5321,15 @@ impl ChildPollState {
         self.prune_in_flight_cleared(id);
         self.pending_clear_unread_prompts.remove(id);
         self.pending_cleared_cut_off_nested.remove(id)
+    }
+
+    /// Whether `id` has a deferred cut-off clear that every unread live stop at `stop_indices` comes
+    /// after.
+    fn has_pending_clear_through(&self, id: &NativeSessionId, stop_indices: &[usize]) -> bool {
+        self.pending_cleared_cut_off_nested.contains(id)
+            && stop_indices
+                .iter()
+                .all(|&idx| self.unread_live[idx].re_cut_off_pending_clear.contains(id))
     }
 
     /// Drops a deferred cut-off clear for `id` on a stop (without transferring it to a live
@@ -5297,7 +5596,7 @@ impl ChildPollState {
     /// (`running_nested_watermarks`, `stop_watermarks`, `StoppedNestedRun::stop_watermark`, and
     /// `had_live_step` on `PoppedInterrupt` / `LiveStep`) so mid-session upgrades across in-flight
     /// stops and popped interrupts settle identically.
-    fn migrate_legacy_running_nested_watermarks(&mut self, payload: &Value) {
+    fn migrate_legacy_watermarks_and_interrupts(&mut self, payload: &Value) {
         if payload.get("running_nested_watermarks").is_none() {
             let entries: Vec<(NativeSessionId, usize)> = self
                 .running_nested
@@ -5876,6 +6175,18 @@ impl ChildPollState {
         self.stopped_nested.extend(nested.iter().cloned());
     }
 
+    /// Forgets that a popped interrupt and the unread live stops at `stop_indices` told Steady that
+    /// `id` stopped, as an answer replaced that before `id` began another run.
+    fn forget_replaced_stops(&mut self, id: &NativeSessionId, stop_indices: &[usize]) {
+        for popped in &mut self.popped_interrupts {
+            popped.stopped_nested.remove(id);
+        }
+        for &stop_idx in stop_indices {
+            self.unread_live[stop_idx].stopped.remove(id);
+            self.unread_live[stop_idx].stopped_nested.remove(id);
+        }
+    }
+
     /// Clears all nested-stop and cut-off tracking for `id` when its own parent starts or
     /// resumes it. When `id` is cut off on the timeline before an unread ancestor resume in
     /// `unread_live`, records the clear in chronological order on the first such ancestor-resume
@@ -5900,13 +6211,7 @@ impl ChildPollState {
             self.unawaited_nested_answers.remove(id);
         }
         if self.answered_since_told.contains(id) {
-            for popped in &mut self.popped_interrupts {
-                popped.stopped_nested.remove(id);
-            }
-            for &stop_idx in unread_stops_at_or_after {
-                self.unread_live[stop_idx].stopped.remove(id);
-                self.unread_live[stop_idx].stopped_nested.remove(id);
-            }
+            self.forget_replaced_stops(id, unread_stops_at_or_after);
         }
         self.clear_stopped_nested_tracking(id);
         self.stopped_while_idle.remove(id);
@@ -6063,6 +6368,7 @@ impl ChildPollState {
                 if is_cut_off_recipient(&id, &self.subagent_parents, &cut_off)
                     && !pending_cleared.contains(&id)
                     && !watermark_cleared.contains(&id)
+                    && !self.watermarks.unresolved_clear_deps.contains_key(&id)
                     && all_ancestors_read(&id, root, &self.subagent_parents, read_ok)
                 {
                     live.ignored_cut_off = true;
@@ -6622,6 +6928,13 @@ impl ChildPollState {
                             self.answered_since_told.remove(conversation);
                             self.stopped_nested.insert(conversation.clone());
                         }
+                    } else if wake
+                        .starter_watermark
+                        .is_some_and(|w| self.is_ahead_of_parent(conversation, w))
+                    {
+                        // An unread root message started it again after that stop, so this answer
+                        // wakes no idle Subagent.
+                        self.woken_for_idle_report.insert(conversation.clone());
                     } else if !self.take_unawaited_direct_answer(conversation) {
                         if has_popped_interrupt || self.allows_pre_interrupt_answer(conversation) {
                             self.woken_for_idle_report.insert(conversation.clone());
@@ -7064,7 +7377,12 @@ impl AgyAdapter {
                         for id in killed_descendants {
                             killed_descendant_watermarks
                                 .entry(id.clone())
-                                .or_insert_with(|| next.parent_sends_for(id));
+                                .or_insert_with(|| {
+                                    next.stopped_nested_runs
+                                        .get(id)
+                                        .and_then(|run| run.stop_watermark)
+                                        .unwrap_or_else(|| next.parent_sends_for(id))
+                                });
                         }
                     };
                     let mut open_calls = BTreeMap::new();
@@ -7257,6 +7575,8 @@ impl AgyAdapter {
                                                             .interrupted_nested
                                                             .contains(&id)
                                                             && !(next.is_cleared_later(&id)
+                                                                && !next
+                                                                    .cleared_after_parent_sends_from_prior_poll(&id)
                                                                 && (next
                                                                     .has_post_clear_nested_run(
                                                                         &id,
@@ -7633,9 +7953,8 @@ impl AgyAdapter {
                     {
                         next.note_incoming_starter_message(
                             &conversation,
-                            starter,
                             receipts.starter_sends_needed(),
-                            &stopped_in_poll,
+                            next.is_pre_stop(starter, &conversation, &stopped_in_poll),
                         );
                     }
                     current_watermark =
@@ -7666,7 +7985,18 @@ impl AgyAdapter {
                                 ..
                             } => {
                                 let id = NativeSessionId::new(subagent.as_str());
-                                next.should_hold_post_watermark_answer(&id).then_some(id)
+                                let answers_earlier_run = next.is_answer_before_pending_clears(
+                                    &conversation,
+                                    &id,
+                                    receipts.starter_sends_needed(),
+                                    current_watermark,
+                                );
+                                if answers_earlier_run {
+                                    next.watermarks.pre_run_watermarks.remove(&id);
+                                }
+                                (!answers_earlier_run
+                                    && next.should_hold_post_watermark_answer(&id))
+                                .then_some(id)
                             }
                             _ => None,
                         })
@@ -7758,6 +8088,25 @@ impl AgyAdapter {
                                     next.stopped_by_starter.remove(&recipient);
                                     next.woken_for_idle_report.remove(&recipient);
                                     next.scratch.answered_in_poll.remove(&recipient);
+                                    if !next.has_unresolved_starter_send(
+                                        &sender,
+                                        receipts.starter_sends_needed(),
+                                    ) && !next
+                                        .scratch
+                                        .messaged_with_start
+                                        .contains_key(&recipient)
+                                        && (next.take_running_before_reached_stop(
+                                            &recipient,
+                                            current_watermark,
+                                        ) || next.take_untold_reached_stop(
+                                            &recipient,
+                                            current_watermark,
+                                        ))
+                                    {
+                                        child_finished.push(DeferredEvent::finalized(
+                                            stopped_event(&recipient),
+                                        ));
+                                    }
                                     next.note_starter_send_watermark(
                                         &sender,
                                         &recipient,
@@ -7783,6 +8132,16 @@ impl AgyAdapter {
                                                 next.propagate_starter_clear_to_child(
                                                     &sender, &recipient,
                                                 );
+                                                if !next.has_unresolved_starter_send(
+                                                    &sender,
+                                                    receipts.starter_sends_needed(),
+                                                ) {
+                                                    next.clear_cut_off_before_unread_stop(
+                                                        &sender,
+                                                        &recipient,
+                                                        current_watermark,
+                                                    );
+                                                }
                                             }
                                         }
                                         if !next
@@ -7792,25 +8151,83 @@ impl AgyAdapter {
                                         {
                                             let post_clear = next.is_cleared_later(&recipient);
                                             let existing_from_earlier_epoch = next
-                                                .stopped_nested_runs
-                                                .get(&recipient)
-                                                .and_then(|run| run.stop_watermark)
-                                                .is_some_and(|w| w < current_watermark);
+                                                .is_stopped_run_from_earlier_epoch(
+                                                    &recipient,
+                                                    current_watermark,
+                                                );
                                             if next.stopped_nested.contains(&recipient)
                                                 && !existing_from_earlier_epoch
                                                 && (!post_clear
                                                     || next.has_post_clear_nested_run(&recipient))
                                             {
+                                                let is_unresolved = next
+                                                    .has_unresolved_starter_send(
+                                                        &sender,
+                                                        receipts.starter_sends_needed(),
+                                                    );
+                                                let is_told =
+                                                    !next.answered_since_told.contains(&recipient);
+                                                let after_parent_run = next.is_ahead_of_parent(
+                                                    &recipient,
+                                                    current_watermark,
+                                                );
                                                 let run = next.stopped_nested_run_mut(&recipient);
+                                                if run.balance > 0
+                                                    && !run.is_awaited
+                                                    && ((after_parent_run
+                                                        && run.stop_watermark.is_none())
+                                                        || (is_unresolved && is_told))
+                                                {
+                                                    // No answer came between the root message that
+                                                    // began this run and this later one, so it
+                                                    // begins no run that is still to be reported.
+                                                    run.balance = 1;
+                                                    run.is_awaited = true;
+                                                    run.run_watermark = Some(current_watermark);
+                                                }
+                                                if run.balance <= 0
+                                                    && !run.is_awaited
+                                                    && behind_stop_watermark.is_some()
+                                                {
+                                                    run.run_watermark = Some(current_watermark);
+                                                    run.stop_watermark = behind_stop_watermark;
+                                                }
                                                 run.begin_in_starter();
                                                 run.from_idle_starter_send |= from_idle;
                                             } else {
+                                                if existing_from_earlier_epoch
+                                                    && let Some(earlier) =
+                                                        current_watermark.checked_sub(1)
+                                                    && take_queued_stop_at_or_before(
+                                                        &mut killed_descendants,
+                                                        &mut killed_descendant_watermarks,
+                                                        &mut deferred_finished,
+                                                        &recipient,
+                                                        earlier,
+                                                    )
+                                                {
+                                                    child_finished.push(DeferredEvent::finalized(
+                                                        stopped_event(&recipient),
+                                                    ));
+                                                    if !has_stopped_event(
+                                                        &deferred_finished,
+                                                        &recipient,
+                                                    ) {
+                                                        stopped_by_parent.remove(&recipient);
+                                                    }
+                                                }
                                                 next.remove_running_nested(&recipient);
                                                 stopped_in_poll.insert(recipient.clone());
                                                 let mut run =
                                                     StoppedNestedRun::running_in_starter();
                                                 run.from_idle_starter_send = from_idle;
                                                 run.post_clear = post_clear;
+                                                run.run_watermark = (!next
+                                                    .has_unresolved_starter_send(
+                                                        &sender,
+                                                        receipts.starter_sends_needed(),
+                                                    ))
+                                                .then_some(current_watermark);
                                                 run.stop_watermark = stop_watermarks
                                                     .range(current_watermark..)
                                                     .next()
@@ -7822,8 +8239,23 @@ impl AgyAdapter {
                                                 {
                                                     popped.stopped_nested.insert(recipient.clone());
                                                 }
-                                                let told_steady =
-                                                    next.is_told_later_before_clear(&recipient);
+                                                // What Steady was told of an earlier run, or an
+                                                // answer that replaced it, says nothing of this one.
+                                                let told_steady = if existing_from_earlier_epoch {
+                                                    !next.answered_since_told.contains(&recipient)
+                                                        && next
+                                                            .unread_live_stops_at_or_after(
+                                                                &recipient,
+                                                                current_watermark,
+                                                            )
+                                                            .iter()
+                                                            .any(|&idx| {
+                                                                next.unread_live[idx]
+                                                                    .is_told(&recipient)
+                                                            })
+                                                } else {
+                                                    next.is_told_later_before_clear(&recipient)
+                                                };
                                                 next.record_stopped_nested(
                                                     recipient,
                                                     run,
@@ -7947,14 +8379,10 @@ impl AgyAdapter {
                                             );
                                         let sender_pending_clear_valid =
                                             !starter_clear_from_later_epoch
-                                                && next
-                                                    .pending_cleared_cut_off_nested
-                                                    .contains(&sender)
-                                                && !unread_stops_after_send.iter().any(|&idx| {
-                                                    !next.unread_live[idx]
-                                                        .re_cut_off_pending_clear
-                                                        .contains(&sender)
-                                                });
+                                                && next.has_pending_clear_through(
+                                                    &sender,
+                                                    &unread_stops_after_send,
+                                                );
                                         if sender_pending_clear_valid
                                             || (!starter_clear_from_later_epoch
                                                 && next
@@ -8323,6 +8751,7 @@ impl AgyAdapter {
                                                     from_idle_starter_send: false,
                                                     post_clear,
                                                     stop_watermark: None,
+                                                    run_watermark: None,
                                                 },
                                                 false,
                                             );
@@ -8418,6 +8847,10 @@ impl AgyAdapter {
                 } else if !next.stopped_by_starter.contains(&id) {
                     let mut run = StoppedNestedRun::from_run_count(&count);
                     run.post_clear = next.is_cleared_later(&id);
+                    if count.answered == 0 && next.watermarks.pre_run_watermarks.contains_key(&id) {
+                        // Everything before the later message is the one run that is set aside.
+                        run.balance = run.balance.min(1);
+                    }
                     if stopped_by_parent.contains(&id) {
                         next.remove_running_nested(&id);
                         next.record_stopped_nested(id, run, true);
@@ -8835,6 +9268,26 @@ fn take_killed_descendant_at_or_before(
     remove_from_vec(killed_descendants, subagent)
 }
 
+/// Takes the queued `Stopped` of `subagent` that a stop at or before `max_watermark` caused, from
+/// both queues, returning whether there was one.
+fn take_queued_stop_at_or_before(
+    killed_descendants: &mut Vec<NativeSessionId>,
+    killed_descendant_watermarks: &mut BTreeMap<NativeSessionId, usize>,
+    deferred_finished: &mut [Vec<DeferredEvent>],
+    subagent: &NativeSessionId,
+    max_watermark: usize,
+) -> bool {
+    let took_killed = take_killed_descendant_at_or_before(
+        killed_descendants,
+        killed_descendant_watermarks,
+        subagent,
+        max_watermark,
+    );
+    let took_deferred =
+        take_first_stopped_event_at_or_before(deferred_finished, subagent, max_watermark);
+    took_killed || took_deferred
+}
+
 fn has_stopped_event(deferred_finished: &[Vec<DeferredEvent>], subagent: &NativeSessionId) -> bool {
     let target = stopped_event(subagent);
     deferred_finished.iter().any(|finished| {
@@ -9216,7 +9669,7 @@ impl Adapter for AgyAdapter {
             .migrate_legacy_cut_off_awaiting(&blob.payload);
         adapter
             .child_poll
-            .migrate_legacy_running_nested_watermarks(&blob.payload);
+            .migrate_legacy_watermarks_and_interrupts(&blob.payload);
         Ok(adapter)
     }
 }

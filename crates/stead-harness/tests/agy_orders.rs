@@ -50,6 +50,7 @@ use stead_harness::launch::HeadlessSession;
 
 use Action::{Answer, Interrupt, Kill, KillAll, Message, Prompt, Start};
 use Actor::{Child, Deep, Nested, Parent};
+use Part::{Flush, One};
 use Step::{Do, DoCanceled, DoIdleAnswer, LeaveOut, Live, Poll, Write};
 
 /// A conversation. Each one starts the next.
@@ -1329,6 +1330,8 @@ struct Player {
     told: [usize; 4],
     /// How often Steady was told that a Subagent stopped before it was told of an earlier answer.
     early_stops: [usize; 4],
+    /// How often Steady was told that a Subagent stopped.
+    stops_told: [usize; 4],
 }
 
 impl Player {
@@ -1346,6 +1349,7 @@ impl Player {
             open_prompts: Vec::new(),
             told: [0; 4],
             early_stops: [0; 4],
+            stops_told: [0; 4],
         }
     }
 
@@ -1463,7 +1467,9 @@ impl Player {
             let mut subagents = SUBAGENTS.into_iter();
             let who = subagents.find(|who| who.id() == subagent.as_str());
             let who = who.unwrap();
-            if report != Report::Stopped {
+            if report == Report::Stopped {
+                self.stops_told[who as usize] += 1;
+            } else {
                 self.skip_stops(who);
             }
             let told = &mut self.told[who as usize];
@@ -1519,6 +1525,51 @@ fn play(history: &[Step]) {
         let history = &history[..steps];
         panic!("{reason} after the last step of this history:\n\nplay(&{history:?});\n");
     }
+}
+
+/// Part of a history in which each actor's transcript catches up at once.
+#[derive(Debug, Clone, Copy)]
+enum Part {
+    One(Step),
+    /// Agy writes every line of this actor's transcript that it can by now.
+    Flush(Actor),
+}
+
+/// The history that `parts` make, which must run into no known defect.
+fn history_of(parts: &[Part]) -> Vec<Step> {
+    let mut world = World::default();
+    for step in FIRST_PROMPT {
+        world.step(step);
+    }
+    let mut history = Vec::new();
+    for part in parts {
+        match *part {
+            One(step) => {
+                world.step(step);
+                history.push(step);
+            }
+            Flush(of) => {
+                while world.allows(Write(of)) {
+                    world.step(Write(of));
+                    history.push(Write(of));
+                }
+            }
+        }
+    }
+    assert!(world.defects.is_empty(), "{:?}: {history:?}", world.defects);
+    history
+}
+
+/// Plays `history` like [`play`], and returns how often Steady was told that `who` stopped.
+/// [`Player::skip_stops`] accepts one report for several stops in a row, so a history that must
+/// report each of them has to count.
+fn play_and_count_stops(history: &[Step], who: Actor) -> usize {
+    play(history);
+    let mut player = Player::new();
+    for step in FIRST_PROMPT.iter().chain(history) {
+        player.step(*step).unwrap();
+    }
+    player.stops_told[who as usize]
 }
 
 /// How many steps a history took to fail, and why it did.
@@ -7476,5 +7527,1005 @@ fn epoch_0_left_out_parent_message_to_nested_survives_prior_poll_epoch_1_starter
         Do(Answer(Nested)),
         Write(Child),
         Poll,
+    ]);
+}
+
+/// `Child` starts `Nested`, which answers, and Stead reads all of it.
+const IDLE_NESTED: [Part; 10] = [
+    One(Do(Start(Child))),
+    One(Live),
+    Flush(Parent),
+    Flush(Child),
+    One(Do(Start(Nested))),
+    Flush(Child),
+    Flush(Nested),
+    One(Do(Answer(Nested))),
+    Flush(Child),
+    One(Poll),
+];
+
+/// A new Turn after an interrupt, in which live output reports that `Child` is messaged.
+const RESUME_CHILD: [Part; 4] = [
+    One(Do(Prompt)),
+    One(Live),
+    One(Do(Message(Parent, Child))),
+    One(Live),
+];
+
+#[test]
+fn pre_stop_starter_sends_of_two_epochs_in_one_poll_report_each_stopped_run() {
+    // One poll reads a message to `Nested` from before `Interrupt 1` and one from after it, while
+    // the stop that follows both is still unread. The second message begins its own run, and the
+    // first one's stop must not be lost in it.
+    for resumed_before in [false, true] {
+        for second_stop in [KillAll(Parent), Interrupt] {
+            for answers in [false, true] {
+                let mut parts = IDLE_NESTED.to_vec();
+                if resumed_before {
+                    parts.extend([One(Do(Message(Parent, Child))), One(Live)]);
+                }
+                parts.extend([
+                    One(Do(Message(Child, Nested))),
+                    One(Do(Interrupt)),
+                    One(Live),
+                ]);
+                parts.extend(RESUME_CHILD);
+                parts.push(One(Do(Message(Child, Nested))));
+                if answers {
+                    parts.push(One(Do(Answer(Nested))));
+                }
+                parts.extend([
+                    One(Do(second_stop)),
+                    One(Live),
+                    Flush(Child),
+                    Flush(Nested),
+                    One(Poll),
+                    Flush(Parent),
+                    One(Poll),
+                ]);
+                let stops = play_and_count_stops(&history_of(&parts), Nested);
+                let expected = if answers { 1 } else { 2 };
+                assert_eq!(
+                    stops, expected,
+                    "{resumed_before} {second_stop:?} {answers}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn root_message_before_an_already_read_later_epoch_start_or_send_is_stopped_once() {
+    // An earlier poll read the message that `Child` sent `Nested` after the interrupt. The root
+    // message to `Nested` from before it must neither count as a run of the later epoch nor be
+    // dropped, wherever the later stop comes.
+    for interrupt in [Live, LeaveOut] {
+        for root_message in [Live, LeaveOut] {
+            for resumed_before in [false, true] {
+                for second_stop in [KillAll(Parent), Interrupt] {
+                    for stop_before_poll in [false, true] {
+                        for answers in [false, true] {
+                            let mut parts = IDLE_NESTED.to_vec();
+                            if resumed_before {
+                                parts.extend([One(Do(Message(Parent, Child))), One(Live)]);
+                            }
+                            parts.extend([
+                                One(Do(Message(Parent, Nested))),
+                                One(root_message),
+                                One(Do(Interrupt)),
+                                One(interrupt),
+                            ]);
+                            parts.extend(RESUME_CHILD);
+                            parts.push(One(Do(Message(Child, Nested))));
+                            if answers {
+                                parts.push(One(Do(Answer(Nested))));
+                            }
+                            let stop = [One(Do(second_stop)), One(Live)];
+                            let read = [Flush(Child), Flush(Nested), One(Poll)];
+                            if stop_before_poll {
+                                parts.extend(stop);
+                                parts.extend(read);
+                            } else {
+                                parts.extend(read);
+                                parts.extend(stop);
+                            }
+                            parts.extend([Flush(Parent), One(Poll)]);
+                            let stops = play_and_count_stops(&history_of(&parts), Nested);
+                            if !answers {
+                                assert_eq!(
+                                    stops, 2,
+                                    "{interrupt:?} {root_message:?} {resumed_before} \
+                                     {second_stop:?} {stop_before_poll}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn clear_reached_ahead_of_a_popped_interrupt_keeps_nested_cut_off() {
+    // `Interrupt 1` cuts `Nested` off again after `Child`'s message, so the root message of the
+    // next Turn starts nothing, even if the poll that reaches all of it has already scanned a
+    // message of a still later Turn.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Do(Start(Nested)),
+        Write(Child),
+        Write(Parent),
+        Do(Answer(Nested)),
+        Write(Parent),
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        Write(Nested),
+        Write(Child),
+        Do(Answer(Nested)),
+        LeaveOut,
+        Write(Parent),
+        Write(Nested),
+        Write(Parent),
+        Do(Interrupt),
+        Do(Prompt),
+        Poll,
+        LeaveOut,
+        Live,
+        Write(Child),
+        Write(Child),
+        Do(Message(Parent, Nested)),
+        Write(Child),
+        Write(Child),
+        DoCanceled,
+        Write(Parent),
+        Write(Parent),
+        Do(Prompt),
+        LeaveOut,
+        Live,
+        Live,
+        Write(Child),
+        Write(Child),
+        Do(Message(Parent, Child)),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Do(Message(Child, Nested)),
+        Write(Nested),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Poll,
+    ]);
+
+    // The same without the answer before `Interrupt 1`, and without the last resume.
+    play(&[
+        Do(Start(Child)),
+        LeaveOut,
+        Write(Parent),
+        Do(Start(Nested)),
+        Write(Parent),
+        Do(Answer(Nested)),
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        Write(Child),
+        DoCanceled,
+        Live,
+        Do(Prompt),
+        Write(Nested),
+        Do(Message(Parent, Nested)),
+        DoCanceled,
+        Do(Prompt),
+        Write(Nested),
+        LeaveOut,
+        Do(Message(Parent, Child)),
+        Live,
+        Live,
+        Write(Child),
+        LeaveOut,
+        Poll,
+        Write(Parent),
+        Write(Child),
+        Live,
+        Write(Child),
+        LeaveOut,
+        Do(Message(Child, Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+    ]);
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Nested),
+        DoIdleAnswer(Nested),
+        Poll,
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        Write(Parent),
+        Do(Answer(Nested)),
+        LeaveOut,
+        Write(Nested),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        DoCanceled,
+        LeaveOut,
+        Do(Prompt),
+        Write(Parent),
+        Live,
+        Write(Child),
+        Write(Child),
+        Do(Message(Parent, Nested)),
+        LeaveOut,
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Do(Interrupt),
+        Write(Parent),
+        Write(Child),
+        Live,
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Do(Prompt),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Do(Start(Nested)),
+        Do(Answer(Nested)),
+        Write(Nested),
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Do(Message(Child, Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Do(Interrupt),
+        Do(Prompt),
+        Do(Message(Parent, Nested)),
+        Do(Interrupt),
+        Do(Prompt),
+        LeaveOut,
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Message(Child, Nested)),
+        LeaveOut,
+        Write(Child),
+        LeaveOut,
+        DoIdleAnswer(Nested),
+        Write(Parent),
+        Live,
+        Write(Child),
+        Write(Nested),
+        Poll,
+        Do(KillAll(Parent)),
+        Write(Child),
+        Write(Child),
+        LeaveOut,
+        Write(Child),
+        Write(Child),
+        LeaveOut,
+        Poll,
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+}
+
+#[test]
+fn pre_stop_child_start_or_send_after_an_earlier_interrupt_accepts_root_messages() {
+    // `Child` starts or messages a Subagent after `Interrupt 1`, which answers and gets a root
+    // message, before a `kill_all` that is still unread when a poll reads `Child`. That the start
+    // or message is from before the `kill_all` doesn't put it before `Interrupt 1`.
+    for (interrupt, resume) in [(LeaveOut, Live), (Live, Live), (LeaveOut, LeaveOut)] {
+        for was_started in [false, true] {
+            let mut parts = if was_started {
+                IDLE_NESTED.to_vec()
+            } else {
+                IDLE_NESTED[..4].to_vec()
+            };
+            let last = if was_started {
+                Message(Child, Nested)
+            } else {
+                parts.push(One(Poll));
+                Start(Nested)
+            };
+            parts.extend([
+                One(Do(Interrupt)),
+                One(interrupt),
+                One(Do(Prompt)),
+                One(Live),
+                One(Do(Message(Parent, Child))),
+                One(resume),
+                One(Do(last)),
+                One(Do(Answer(Nested))),
+                One(Do(Message(Parent, Nested))),
+                One(LeaveOut),
+                One(Do(KillAll(Parent))),
+                One(Live),
+                Flush(Child),
+                Flush(Nested),
+                One(Poll),
+                Flush(Parent),
+                One(Poll),
+            ]);
+            play(&history_of(&parts));
+        }
+    }
+    // Three levels down, with `Child`'s own message to `Nested` still unread in the first poll.
+    for root_message in [Live, LeaveOut] {
+        for polls_between in [false, true] {
+            let mut parts = IDLE_NESTED[..7].to_vec();
+            parts.extend([One(Poll), One(Do(Interrupt)), One(LeaveOut)]);
+            parts.extend(RESUME_CHILD);
+            parts.extend([
+                One(Do(Message(Child, Nested))),
+                One(Do(Start(Deep))),
+                One(Do(Answer(Deep))),
+                One(Do(Message(Parent, Deep))),
+                One(root_message),
+                One(Do(KillAll(Parent))),
+                One(Live),
+                Flush(Nested),
+                Flush(Deep),
+                One(Poll),
+                Flush(Child),
+            ]);
+            if polls_between {
+                parts.push(One(Poll));
+            }
+            parts.extend([Flush(Parent), One(Poll)]);
+            play(&history_of(&parts));
+        }
+    }
+    play(&[
+        Do(Start(Child)),
+        Write(Child),
+        Write(Parent),
+        Do(Start(Nested)),
+        Write(Parent),
+        LeaveOut,
+        DoIdleAnswer(Nested),
+        Do(Interrupt),
+        Do(Prompt),
+        Do(Message(Parent, Child)),
+        Live,
+        Write(Nested),
+        Do(Message(Child, Nested)),
+        Live,
+        Write(Nested),
+        LeaveOut,
+        Write(Child),
+        Write(Parent),
+        DoIdleAnswer(Nested),
+        Write(Parent),
+        Do(Message(Parent, Nested)),
+        Live,
+        Do(KillAll(Parent)),
+        Live,
+        Write(Child),
+        Write(Child),
+        Write(Parent),
+        Write(Nested),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+    play(&[
+        Do(Start(Child)),
+        Write(Parent),
+        LeaveOut,
+        Write(Parent),
+        Do(Start(Nested)),
+        Write(Child),
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        Write(Nested),
+        Do(Message(Parent, Child)),
+        Write(Child),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Live,
+        Write(Parent),
+        Do(Message(Child, Nested)),
+        Write(Parent),
+        Do(Answer(Nested)),
+        Write(Nested),
+        Write(Child),
+        Poll,
+        Write(Child),
+        Write(Child),
+        Do(Message(Parent, Nested)),
+        DoCanceled,
+        Write(Child),
+        Write(Child),
+        Poll,
+        Live,
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Nested),
+    ]);
+}
+
+#[test]
+fn later_epoch_runs_read_across_polls_keep_earlier_stops() {
+    // An answer of a run that began after a stop waits for that stop, even if `Nested` itself was
+    // started after an earlier one.
+    play(&[
+        Do(Start(Child)),
+        Write(Child),
+        LeaveOut,
+        Write(Parent),
+        Do(Interrupt),
+        Write(Parent),
+        Live,
+        Do(Prompt),
+        Do(Message(Parent, Child)),
+        Do(Start(Nested)),
+        Live,
+        Write(Child),
+        DoCanceled,
+        Live,
+        Live,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        Live,
+        Write(Child),
+        Do(Answer(Nested)),
+        Write(Nested),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Do(KillAll(Parent)),
+        Poll,
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+    ]);
+
+    // An answer after the resume doesn't wake `Child` for the stop that found it idle.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Do(Start(Nested)),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Write(Child),
+        DoIdleAnswer(Child),
+        Do(Message(Parent, Nested)),
+        Do(Interrupt),
+        Live,
+        Do(Prompt),
+        LeaveOut,
+        Write(Nested),
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        Do(Answer(Nested)),
+        Live,
+        Write(Nested),
+        Live,
+        Write(Child),
+        Do(KillAll(Parent)),
+        Live,
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+
+    // The start of `Nested` and a root message to it, read together, are one run.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Do(Start(Nested)),
+        Write(Child),
+        Do(Message(Parent, Nested)),
+        Write(Child),
+        Live,
+        Write(Child),
+        Write(Nested),
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Write(Nested),
+        Write(Child),
+        Do(Message(Child, Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        DoIdleAnswer(Nested),
+        Write(Parent),
+        Do(KillAll(Parent)),
+        Write(Parent),
+        Live,
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+    play(&[
+        Do(Start(Child)),
+        Do(Start(Nested)),
+        Write(Nested),
+        Live,
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Write(Child),
+        Do(Message(Parent, Nested)),
+        Live,
+        Write(Child),
+        Write(Parent),
+        Do(Interrupt),
+        Live,
+        Write(Nested),
+        Write(Child),
+        Do(Prompt),
+        Live,
+        Do(Message(Parent, Child)),
+        Live,
+        Write(Child),
+        Write(Child),
+        Do(Message(Child, Nested)),
+        Do(Answer(Nested)),
+        Write(Parent),
+        Write(Nested),
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Do(KillAll(Parent)),
+        Live,
+        Poll,
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+
+    // A queued stop of the earlier run survives the answer of the later one.
+    play(&[
+        Do(Start(Child)),
+        Do(Start(Nested)),
+        DoIdleAnswer(Nested),
+        Do(Message(Child, Nested)),
+        Live,
+        Write(Parent),
+        Write(Nested),
+        DoCanceled,
+        Write(Child),
+        Do(Prompt),
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Message(Child, Nested)),
+        Live,
+        DoIdleAnswer(Nested),
+        Write(Parent),
+        LeaveOut,
+        Write(Nested),
+        Write(Child),
+        Do(KillAll(Parent)),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Poll,
+        Write(Nested),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Poll,
+    ]);
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Do(Start(Nested)),
+        DoIdleAnswer(Nested),
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        LeaveOut,
+        Write(Nested),
+        Write(Nested),
+        Write(Parent),
+        Write(Parent),
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Write(Child),
+        Do(Message(Parent, Child)),
+        Write(Child),
+        Do(Message(Child, Nested)),
+        Write(Parent),
+        Do(Answer(Nested)),
+        Do(KillAll(Parent)),
+        Write(Child),
+        Poll,
+        Write(Child),
+        Write(Child),
+        Live,
+        Write(Nested),
+        LeaveOut,
+        Write(Child),
+        Live,
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Poll,
+    ]);
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Do(Start(Nested)),
+        Write(Child),
+        Do(Answer(Nested)),
+        Write(Child),
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Write(Nested),
+        Do(Message(Parent, Nested)),
+        Write(Child),
+        Live,
+        Write(Child),
+        DoCanceled,
+        Live,
+        Write(Nested),
+        Do(Prompt),
+        Write(Parent),
+        Do(Message(Parent, Child)),
+        Do(Message(Child, Nested)),
+        Live,
+        Write(Child),
+        Write(Child),
+        Live,
+        DoIdleAnswer(Nested),
+        Write(Nested),
+        Do(KillAll(Parent)),
+        LeaveOut,
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+
+    // `Deep`'s stop is reported in the order of `Nested`'s transcript, not of `Child`'s.
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Do(Start(Nested)),
+        Write(Child),
+        Do(Start(Deep)),
+        Do(Answer(Deep)),
+        Write(Deep),
+        Write(Child),
+        Write(Parent),
+        Write(Nested),
+        Write(Parent),
+        Write(Child),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Do(Message(Nested, Deep)),
+        Write(Deep),
+        Write(Nested),
+        Write(Nested),
+        Poll,
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Do(Message(Parent, Child)),
+        LeaveOut,
+        Do(Message(Child, Nested)),
+        Write(Child),
+        Write(Child),
+        Write(Child),
+        Do(Message(Nested, Deep)),
+        Write(Nested),
+        Write(Nested),
+        Write(Parent),
+        DoIdleAnswer(Deep),
+        Write(Parent),
+        Write(Nested),
+        Do(KillAll(Parent)),
+        LeaveOut,
+        Write(Parent),
+        Write(Deep),
+        Write(Parent),
+        Write(Nested),
+        Poll,
+    ]);
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Do(Start(Nested)),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Nested),
+        Do(Start(Deep)),
+        Write(Nested),
+        Write(Deep),
+        Write(Child),
+        Write(Child),
+        Write(Nested),
+        Do(Answer(Deep)),
+        Write(Nested),
+        Do(Message(Parent, Deep)),
+        LeaveOut,
+        Do(Interrupt),
+        Live,
+        Poll,
+        Do(Prompt),
+        Write(Deep),
+        Do(Message(Parent, Child)),
+        Live,
+        Do(Message(Child, Nested)),
+        Write(Child),
+        Write(Child),
+        Live,
+        Write(Child),
+        Write(Nested),
+        Do(Message(Nested, Deep)),
+        Do(Answer(Deep)),
+        Do(KillAll(Parent)),
+        Write(Deep),
+        Write(Nested),
+        Write(Parent),
+        Write(Nested),
+        Write(Nested),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Write(Parent),
+        Poll,
+    ]);
+    play(&[
+        Do(Start(Child)),
+        LeaveOut,
+        Write(Child),
+        Do(Start(Nested)),
+        Write(Nested),
+        Write(Parent),
+        Do(Start(Deep)),
+        Write(Nested),
+        Write(Parent),
+        Write(Nested),
+        Write(Child),
+        DoIdleAnswer(Deep),
+        Write(Deep),
+        Write(Nested),
+        DoIdleAnswer(Nested),
+        Write(Child),
+        Do(Message(Parent, Deep)),
+        Write(Deep),
+        Live,
+        Do(Interrupt),
+        Poll,
+        Write(Parent),
+        LeaveOut,
+        Write(Parent),
+        Do(Prompt),
+        Do(Message(Parent, Child)),
+        Live,
+        Write(Parent),
+        Do(Message(Child, Nested)),
+        Live,
+        Write(Parent),
+        Write(Child),
+        Write(Parent),
+        Write(Nested),
+        Write(Child),
+        Do(Message(Nested, Deep)),
+        DoIdleAnswer(Deep),
+        Write(Child),
+        Write(Nested),
+        Write(Parent),
+        Write(Child),
+        Write(Nested),
+        Write(Deep),
+        Write(Nested),
+        Poll,
+    ]);
+    play(&[
+        Do(Start(Child)),
+        Live,
+        Write(Child),
+        Do(Start(Nested)),
+        Do(Start(Deep)),
+        Write(Deep),
+        Write(Parent),
+        DoIdleAnswer(Deep),
+        Write(Child),
+        Write(Parent),
+        Write(Child),
+        Write(Nested),
+        Do(Message(Nested, Deep)),
+        Write(Nested),
+        DoCanceled,
+        Write(Nested),
+        LeaveOut,
+        Write(Parent),
+        Do(Prompt),
+        Write(Deep),
+        Write(Nested),
+        Live,
+        Do(Message(Parent, Child)),
+        Write(Child),
+        Live,
+        Do(Message(Child, Nested)),
+        Do(Interrupt),
+        LeaveOut,
+        Do(Prompt),
+        Do(Message(Parent, Child)),
+        Write(Parent),
+        Write(Nested),
+        Live,
+        Write(Parent),
+        Write(Parent),
+        Write(Nested),
+        Do(Message(Child, Nested)),
+        Write(Nested),
+        LeaveOut,
+        Write(Parent),
+        Do(Message(Nested, Deep)),
+        DoIdleAnswer(Deep),
+        Write(Parent),
+        Write(Parent),
+        Do(KillAll(Parent)),
+        Write(Nested),
+        Write(Nested),
+        Write(Nested),
+        Live,
+        Write(Nested),
+        Write(Child),
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Poll,
+        Write(Parent),
+        Write(Parent),
+        Write(Child),
+        Write(Child),
+        Write(Deep),
     ]);
 }
