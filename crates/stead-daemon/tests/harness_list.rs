@@ -683,3 +683,163 @@ fn a_version_probe_does_not_inherit_multiplexer_environment_variables() {
         "TMUX=unset\nTMUX_PANE=unset\nZELLIJ=unset\nZELLIJ_SESSION_NAME=unset\nZELLIJ_PANE_ID=unset\nHERDR_ENV=unset\nHERDR_PANE_ID=unset\nHERDR_SOCKET_PATH=unset\nSTY=unset\n"
     );
 }
+
+#[test]
+fn a_version_probe_isolates_ambient_home_var() {
+    let test_name = "a_version_probe_isolates_ambient_home_var";
+    if !common::in_ambient_harness_env(test_name) {
+        return;
+    }
+    assert_eq!(
+        std::env::var("CLAUDE_CONFIG_DIR").as_deref(),
+        Ok("/ambient/claude")
+    );
+    assert_eq!(
+        std::env::var("PI_CODING_AGENT_DIR").as_deref(),
+        Ok("/ambient/pi")
+    );
+
+    let home = Home::new();
+    let claude_seen = home.root().join("claude-version.env");
+    let pi_seen = home.root().join("pi-version.env");
+    let pi_custom_seen = home.root().join("pi-custom-version.env");
+    let custom_pi_home = home.root().join("custom-pi");
+
+    install(
+        &home,
+        "claude",
+        &format!(
+            "printf '%s\\n' \"${{CLAUDE_CONFIG_DIR-unset}}\" > '{}'\necho '2.1.348 (Claude Code)'",
+            claude_seen.display()
+        ),
+    );
+    install(
+        &home,
+        "pi",
+        &format!(
+            "printf '%s\\n' \"${{PI_CODING_AGENT_DIR-unset}}\" > '{}'\necho 1.10.0",
+            pi_seen.display()
+        ),
+    );
+    let pi_custom_bin = install(
+        &home,
+        "pi-custom",
+        &format!(
+            "printf '%s\\n' \"${{PI_CODING_AGENT_DIR-unset}}\" > '{}'\necho 1.10.0",
+            pi_custom_seen.display()
+        ),
+    );
+    set_up(
+        &home,
+        &format!(
+            r#"
+            [profiles.pi-custom]
+            harness = "pi"
+            binary_path = "{}"
+            home = "{}"
+            "#,
+            pi_custom_bin.display(),
+            custom_pi_home.display(),
+        ),
+    );
+    let _steady = home.start(home.options());
+    let (client, _) = home.connect();
+
+    let harnesses = list(&client);
+    assert!(harnesses.iter().any(|h| h.id == "claude"));
+    assert!(harnesses.iter().any(|h| h.id == "pi"));
+    assert_eq!(fs::read_to_string(&claude_seen).unwrap(), "unset\n");
+    assert_eq!(fs::read_to_string(&pi_seen).unwrap(), "unset\n");
+    assert_eq!(
+        fs::read_to_string(&pi_custom_seen).unwrap(),
+        format!("{}\n", custom_pi_home.display())
+    );
+}
+
+#[test]
+fn a_sign_in_isolates_ambient_home_var() {
+    let test_name = "a_sign_in_isolates_ambient_home_var";
+    if !common::in_ambient_harness_env(test_name) {
+        return;
+    }
+    assert_eq!(
+        std::env::var("PI_CODING_AGENT_DIR").as_deref(),
+        Ok("/ambient/pi")
+    );
+
+    let home = Home::new();
+    let data = home.paths().data;
+    let work_pi_home = home.root().join("work-pi");
+    fs::create_dir_all(home.root().join("user")).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    install(
+        &home,
+        "pi",
+        &format!(
+            r#"case "$*" in
+    *--version) echo 1.10.0; exit ;;
+    --work) tag=work ;;
+    --cleared) tag=cleared ;;
+    *) tag=default ;;
+esac
+printf '%s\n' "${{PI_CODING_AGENT_DIR-unset}}" > '{data}/'"$tag"'.env.part'
+mv '{data}/'"$tag"'.env.part' '{data}/'"$tag"'.env'
+while [ ! -e '{data}/done' ]; do sleep 0.02; done"#,
+            data = data.display()
+        ),
+    );
+    set_up(
+        &home,
+        &format!(
+            r#"
+            [profiles.work]
+            harness = "pi"
+            home = "{}"
+            args = ["--work"]
+
+            [profiles.cleared]
+            harness = "pi"
+            args = ["--cleared"]
+            env.PI_CODING_AGENT_DIR = ""
+            "#,
+            work_pi_home.display()
+        ),
+    );
+    let _steady = home.start(Options {
+        requests: Arc::new(SteadyRequests),
+        ..home.options()
+    });
+    let (client, _) = home.connect();
+    let index = client.subscribe_environment_index();
+
+    let default_term = sign_in(&client, "pi");
+    let work_term = sign_in(&client, "work");
+    let cleared_term = sign_in(&client, "cleared");
+
+    assert_eq!(
+        wait_for("default sign-in env", || fs::read_to_string(
+            data.join("default.env")
+        )
+        .ok()),
+        "unset\n"
+    );
+    assert_eq!(
+        wait_for("work sign-in env", || fs::read_to_string(
+            data.join("work.env")
+        )
+        .ok()),
+        format!("{}\n", work_pi_home.display())
+    );
+    assert_eq!(
+        wait_for("cleared sign-in env", || fs::read_to_string(
+            data.join("cleared.env")
+        )
+        .ok()),
+        "\n"
+    );
+
+    fs::write(data.join("done"), "").unwrap();
+    for term in [default_term, work_term, cleared_term] {
+        wait_for_record(&client, index, &term, false);
+    }
+}

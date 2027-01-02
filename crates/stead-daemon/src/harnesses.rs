@@ -43,8 +43,11 @@ pub(crate) use ingest::Ids;
 pub(crate) use ingest::{ProcessEnd, end_process, record_events};
 pub use ingest::{settle_stopped, settle_stopped_by_user};
 mod launch;
+pub(crate) use launch::{
+    apply_spawn_home_var, direct_command, home_variable, stage as stage_state_file,
+    write_home_files,
+};
 pub use launch::{can_resume, sign_in};
-pub(crate) use launch::{direct_command, stage as stage_state_file, write_home_files};
 mod recovery;
 pub mod replacement;
 mod runner;

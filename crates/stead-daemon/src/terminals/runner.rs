@@ -1916,6 +1916,7 @@ pub(super) fn terminal_environment(
     terminal_id: &TerminalId,
     project_id: Option<&str>,
     thread_id: Option<&str>,
+    extra_env_remove: &[String],
     extra_env: &BTreeMap<String, String>,
 ) -> (Vec<String>, BTreeMap<String, String>) {
     let mut remove = vec!["TERM_PROGRAM".to_owned(), "TERM_PROGRAM_VERSION".to_owned()];
@@ -1930,6 +1931,11 @@ pub(super) fn terminal_environment(
         "STEAD_PROJECT".to_owned(),
         "STEAD_TERMINAL".to_owned(),
     ]);
+    for key in extra_env_remove {
+        if !remove.contains(key) {
+            remove.push(key.clone());
+        }
+    }
     let mut env = BTreeMap::new();
     env.insert("TERM".to_owned(), "xterm-256color".to_owned());
     env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
@@ -2543,5 +2549,48 @@ mod tests {
                 .is_none()
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_environment_merges_and_deduplicates_extra_env_remove() {
+        let terminal_id = TerminalId::new("term-42");
+        let extra_remove = vec![
+            "PI_CODING_AGENT_DIR".to_owned(),
+            "TMUX".to_owned(),
+            "PI_CODING_AGENT_DIR".to_owned(),
+            "CUSTOM".to_owned(),
+        ];
+        let extra_env = BTreeMap::from([("CUSTOM".to_owned(), "kept".to_owned())]);
+        let (remove, env) = terminal_environment(
+            &terminal_id,
+            Some("proj-7"),
+            Some("thread-9"),
+            &extra_remove,
+            &extra_env,
+        );
+        assert_eq!(
+            remove
+                .iter()
+                .filter(|key| key.as_str() == "PI_CODING_AGENT_DIR")
+                .count(),
+            1
+        );
+        assert_eq!(
+            remove.iter().filter(|key| key.as_str() == "TMUX").count(),
+            1
+        );
+        assert_eq!(env.get("CUSTOM").map(String::as_str), Some("kept"));
+        assert_eq!(env.get("TERM").map(String::as_str), Some("xterm-256color"));
+        assert_eq!(env.get("COLORTERM").map(String::as_str), Some("truecolor"));
+        assert_eq!(env.get("TERM_PROGRAM").map(String::as_str), Some("stead"));
+        assert_eq!(
+            env.get("STEAD_TERMINAL").map(String::as_str),
+            Some("term-42")
+        );
+        assert_eq!(env.get("STEAD_PROJECT").map(String::as_str), Some("proj-7"));
+        assert_eq!(
+            env.get("STEAD_THREAD").map(String::as_str),
+            Some("thread-9")
+        );
     }
 }

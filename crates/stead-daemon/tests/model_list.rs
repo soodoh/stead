@@ -1873,3 +1873,141 @@ esac"#,
     let after_crash = model_list(&client2, "renamed", false, None);
     assert_eq!(after_crash.models[0].id, "m-after-crash-recovery");
 }
+
+#[test]
+fn model_list_probes_isolate_ambient_home_var() {
+    let test_name = "model_list_probes_isolate_ambient_home_var";
+    if !common::in_ambient_harness_env(test_name) {
+        return;
+    }
+    assert_eq!(
+        std::env::var("CLAUDE_CONFIG_DIR").as_deref(),
+        Ok("/ambient/claude")
+    );
+    assert_eq!(
+        std::env::var("PI_CODING_AGENT_DIR").as_deref(),
+        Ok("/ambient/pi")
+    );
+
+    let home = Home::new();
+    let fake = fake_harness_bin();
+    let claude_scenario = home.root().join("claude-scenario.json");
+    let pi_scenario = home.root().join("pi-scenario.json");
+    let custom_pi_home = home.root().join("custom-pi");
+    fs::write(
+        &claude_scenario,
+        serde_json::to_string_pretty(&json!({
+            "wire": "claude",
+            "claude_code_version": "2.1.348",
+            "model": "claude-opus-5-5",
+            "initialize": {
+                "models": [
+                    {
+                        "value": "claude-opus-5-5",
+                        "resolvedModel": "claude-opus-5-5",
+                        "displayName": "Opus 5.5",
+                        "description": "Opus"
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &pi_scenario,
+        serde_json::to_string_pretty(&json!({
+            "wire": "pi",
+            "pi": {
+                "version": "1.10.0",
+                "provider": "anthropic",
+                "model": "claude-opus-5-5",
+                "available_models": [
+                    {
+                        "id": "claude-opus-5-5",
+                        "name": "Claude Opus 5.5",
+                        "provider": "anthropic",
+                        "reasoning": false
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let claude_ver = home.root().join("claude-version.env");
+    let claude_mod = home.root().join("claude-models.env");
+    let pi_ver = home.root().join("pi-version.env");
+    let pi_mod = home.root().join("pi-models.env");
+    let pi_custom_ver = home.root().join("pi-custom-version.env");
+    let pi_custom_mod = home.root().join("pi-custom-models.env");
+
+    let install_probe = |name: &str, var: &str, ver: &Path, models: &Path, scenario: &Path| {
+        install_script(
+            &home,
+            name,
+            &format!(
+                r#"if [ "$*" = --version ]; then
+    printf '%s\n' "${{{var}-unset}}" >> "{ver}"
+else
+    printf '%s\n' "${{{var}-unset}}" >> "{models}"
+fi
+exec "{fake}" --scenario "{scenario}" "$@""#,
+                ver = ver.display(),
+                models = models.display(),
+                fake = fake.display(),
+                scenario = scenario.display(),
+            ),
+        )
+    };
+    install_probe(
+        "claude",
+        "CLAUDE_CONFIG_DIR",
+        &claude_ver,
+        &claude_mod,
+        &claude_scenario,
+    );
+    install_probe("pi", "PI_CODING_AGENT_DIR", &pi_ver, &pi_mod, &pi_scenario);
+    let pi_custom_bin = install_probe(
+        "pi-custom",
+        "PI_CODING_AGENT_DIR",
+        &pi_custom_ver,
+        &pi_custom_mod,
+        &pi_scenario,
+    );
+    home.configure(&format!(
+        r#"
+[profiles.pi-custom]
+harness = "pi"
+binary_path = "{}"
+home = "{}"
+"#,
+        pi_custom_bin.display(),
+        custom_pi_home.display(),
+    ));
+
+    let _steady = home.start(steady_options(&home));
+    let (client, _) = home.connect();
+
+    assert!(model_list(&client, "claude", false, None).error.is_none());
+    assert!(model_list(&client, "pi", false, None).error.is_none());
+    assert!(
+        model_list(&client, "pi-custom", false, None)
+            .error
+            .is_none()
+    );
+
+    assert_eq!(fs::read_to_string(&claude_ver).unwrap(), "unset\n");
+    assert_eq!(fs::read_to_string(&claude_mod).unwrap(), "unset\n");
+    assert_eq!(fs::read_to_string(&pi_ver).unwrap(), "unset\n");
+    assert_eq!(fs::read_to_string(&pi_mod).unwrap(), "unset\n");
+    assert_eq!(
+        fs::read_to_string(&pi_custom_ver).unwrap(),
+        format!("{}\n", custom_pi_home.display())
+    );
+    assert_eq!(
+        fs::read_to_string(&pi_custom_mod).unwrap(),
+        format!("{}\n", custom_pi_home.display())
+    );
+}
