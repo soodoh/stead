@@ -17,7 +17,7 @@ import type {
 	EnvironmentConnectionSnapshot,
 	RequestOutcome,
 } from "./connections.ts";
-import type { ThreadLogSession } from "./thread-log-session.ts";
+import type { ThreadLogSubscription } from "./thread-log-subscription.ts";
 
 /** Public client store interface consumed by React Views (reusable by a Tauri shell). */
 export interface AppStore extends ExternalStore<AppStoreSnapshot> {
@@ -29,7 +29,7 @@ export interface AppStore extends ExternalStore<AppStoreSnapshot> {
 	openThreadLog(
 		environmentId: Ulid,
 		threadId: ThreadId,
-	): ThreadLogSession | undefined;
+	): ThreadLogSubscription | undefined;
 }
 
 const AppStoreContext = createContext<AppStore | null>(null);

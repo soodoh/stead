@@ -374,6 +374,38 @@ describe("?item=", () => {
 		expect(scrolledTo).toEqual(["item-050"]);
 	});
 
+	test("still goes to the item after a page on the way to it failed", async () => {
+		const opened = await openConversation({
+			url: `${CONVERSATION_URL}?item=item-050`,
+		});
+		const { app, connection, subscriptionId } = opened;
+		const { scrolledTo, scroller } = layOut(app);
+
+		await connection.sendThreadSnapshot(subscriptionId, messages(101, 100));
+		const page = await connection.nextRequest();
+		await act(async () => {
+			connection.respondError(page.id, {
+				code: "unknown_item",
+				message: "not now",
+			});
+		});
+		// It stays where the failure shows, and the head was never read.
+		expect(scroller.scrollTop).toBe(0);
+		await settleReadWatermark();
+		await expectNoRequest(opened);
+
+		fireEvent.click(app.screen.getByRole("button", { name: "Try again" }));
+		const again = await connection.nextRequest();
+		await act(async () => {
+			connection.respond(again.id, {
+				type: "thread_log_page",
+				items: messages(1, 100),
+				has_older: false,
+			});
+		});
+		expect(scrolledTo).toEqual(["item-050"]);
+	});
+
 	test("opens at the latest items when the log has no such item", async () => {
 		const opened = await openConversation({
 			url: `${CONVERSATION_URL}?item=gone`,
@@ -674,6 +706,24 @@ describe("item kinds", () => {
 		expect(app.screen.getByText("race").tagName).toBe("EM");
 	});
 
+	test("keeps links within a message in the page, and opens others apart", async () => {
+		const opened = await openConversation({ records: READ });
+		const { app, connection, subscriptionId } = opened;
+
+		await connection.sendThreadSnapshot(subscriptionId, [
+			assistant(
+				"item-1",
+				"See the note[^1] and [the docs](https://example.test).\n\n[^1]: Here.",
+			),
+		]);
+
+		const docs = await app.screen.findByRole("link", { name: "the docs" });
+		expect(docs.getAttribute("target")).toBe("_blank");
+		expect(
+			app.screen.getByRole("link", { name: "1" }).getAttribute("target"),
+		).toBeNull();
+	});
+
 	test("highlights a code block once the grammars have loaded", async () => {
 		const opened = await openConversation({ records: READ });
 		const { app, connection, subscriptionId } = opened;
@@ -700,6 +750,21 @@ describe("subscription", () => {
 			type: "unsubscribe",
 			subscription_id: subscriptionId,
 		});
+	});
+
+	test("says so, rather than loading, when there is no way to ask", async () => {
+		const steady = new FakeSteady({
+			name: "docker-host",
+			environmentId: ENV_ID,
+			routes: [],
+		});
+		const app = await renderApp({
+			environments: [steady],
+			url: CONVERSATION_URL,
+		});
+
+		await app.screen.findByText("Not connected to docker-host.");
+		expect(app.screen.queryByText("Loading…")).toBeNull();
 	});
 
 	test("says why when Steady refuses it", async () => {

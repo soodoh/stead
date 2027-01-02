@@ -31,9 +31,9 @@ import {
 } from "@stead/client/browser-storage";
 import { buildsEqual } from "./build.ts";
 import {
-	ClientThreadLogSession,
-	type ThreadLogSession,
-} from "./thread-log-session.ts";
+	ClientThreadLogSubscription,
+	type ThreadLogSubscription,
+} from "./thread-log-subscription.ts";
 
 /** Minimal `sessionStorage` surface used by the Serving Environment reload guard. */
 export interface StorageLike {
@@ -147,7 +147,7 @@ interface ManagedEnvironment {
 	detachReconnect: (() => void) | undefined;
 	detachIndex: (() => void) | undefined;
 	pendingRequests: Map<RequestId, PendingRequest>;
-	threadLogs: Map<SubscriptionId, ClientThreadLogSession>;
+	threadLogs: Map<SubscriptionId, ClientThreadLogSubscription>;
 	snapshot: EnvironmentConnectionSnapshot;
 }
 
@@ -380,18 +380,17 @@ export class EnvironmentConnections implements ExternalStore<AppStoreSnapshot> {
 	openThreadLog(
 		environmentId: Ulid,
 		threadId: ThreadId,
-	): ThreadLogSession | undefined {
+	): ThreadLogSubscription | undefined {
 		const record = this.managed.get(environmentId);
 		if (record?.client === undefined || this.disposed) {
 			return undefined;
 		}
-		const session: ClientThreadLogSession = new ClientThreadLogSession(
-			record.client,
-			threadId,
-			() => record.threadLogs.delete(session.subscriptionId),
-		);
-		record.threadLogs.set(session.subscriptionId, session);
-		return session;
+		const subscription: ClientThreadLogSubscription =
+			new ClientThreadLogSubscription(record.client, threadId, () =>
+				record.threadLogs.delete(subscription.subscriptionId),
+			);
+		record.threadLogs.set(subscription.subscriptionId, subscription);
+		return subscription;
 	}
 
 	/** Loads paired Environments and the browser Device key, then opens one connection per Environment. */

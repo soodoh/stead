@@ -16,36 +16,35 @@ import { isShownItem, ThreadItem } from "../components/thread-items.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { gitStatus, projectName, threadSummary } from "../records.ts";
 import { useAppStore, useEnvironment } from "../store.ts";
-import type { ThreadLogSession, ThreadLogView } from "../thread-log-session.ts";
+import {
+	EMPTY_THREAD_LOG_VIEW,
+	type ThreadLogSubscription,
+} from "../thread-log-subscription.ts";
 import { useLogScroll } from "./log-scroll.ts";
 
 /** How long a new head has shown before the Thread is marked as read up to it. */
 const READ_AFTER_MS = 500;
 
-const NO_LOG: ThreadLogView = {
-	log: undefined,
-	hasOlder: false,
-	loadingOlder: false,
-	pageError: undefined,
-	error: undefined,
-};
 const subscribeToNothing = () => () => {};
-const noLog = () => NO_LOG;
+const noLog = () => EMPTY_THREAD_LOG_VIEW;
 
 /** Subscribes to the Thread's log for as long as this conversation is open. */
 function useThreadLog(environmentId: string, threadId: string) {
 	const store = useAppStore();
-	const [session, setSession] = useState<ThreadLogSession>();
+	const [subscription, setSubscription] = useState<ThreadLogSubscription>();
 	useEffect(() => {
 		const opened = store.openThreadLog(environmentId, threadId);
-		setSession(opened);
+		setSubscription(opened);
 		return () => opened?.close();
 	}, [store, environmentId, threadId]);
 	const view = useSyncExternalStore(
-		session?.subscribe ?? subscribeToNothing,
-		session?.getSnapshot ?? noLog,
+		subscription?.subscribe ?? subscribeToNothing,
+		subscription?.getSnapshot ?? noLog,
 	);
-	const loadOlder = useCallback(() => session?.loadOlder(), [session]);
+	const loadOlder = useCallback(
+		() => subscription?.loadOlder(),
+		[subscription],
+	);
 	return { ...view, loadOlder };
 }
 
@@ -109,14 +108,18 @@ function useReadWatermark(
 	// A log that was restored has a new epoch, and what was marked before says nothing of it.
 	const markedSeq =
 		head !== undefined && marked?.epoch === head.epoch ? marked.seq : 0;
-	const due =
+	// The seq read so far, while there is more than that on screen. It changes with every mark,
+	// which starts the next wait if the head has already moved on.
+	const unreadAfter =
 		visible &&
 		onScreen &&
 		head !== undefined &&
 		readSeq !== undefined &&
-		head.seq > Math.max(readSeq, markedSeq);
+		head.seq > Math.max(readSeq, markedSeq)
+			? Math.max(readSeq, markedSeq)
+			: undefined;
 	useEffect(() => {
-		if (!due) {
+		if (unreadAfter === undefined) {
 			return;
 		}
 		const timer = setTimeout(() => {
@@ -134,7 +137,7 @@ function useReadWatermark(
 				.catch(() => {});
 		}, READ_AFTER_MS);
 		return () => clearTimeout(timer);
-	}, [due, store, environmentId, threadId]);
+	}, [unreadAfter, store, environmentId, threadId]);
 }
 
 /** The latest size of the Thread's own context window, not a Subagent's. */
@@ -185,7 +188,6 @@ export const ConversationView = memo(function ConversationView({
 	);
 	const { scroller, onScroll, showsHead } = useLogScroll({
 		items,
-		isShown: isShownItem,
 		targetId: itemId,
 		hasOlder,
 		loadingOlder,
@@ -210,7 +212,11 @@ export const ConversationView = memo(function ConversationView({
 	} else if (error !== undefined) {
 		emptyText = `Couldn't open this Thread: ${error}`;
 	} else if (shown === undefined) {
-		emptyText = "Loading…";
+		const { kind } = environment.state;
+		emptyText =
+			kind === "offline" || kind === "mismatched"
+				? `Not connected to ${environment.entry.name}.`
+				: "Loading…";
 	} else if (shown.length === 0 && !hasOlder) {
 		emptyText = "Nothing here yet.";
 	}

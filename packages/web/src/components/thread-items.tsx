@@ -74,16 +74,13 @@ function Reasoning({ text }: { readonly text: string }) {
 	);
 }
 
-const NOTICE_STYLES: Record<NoticeLevel, string> = {
-	info: "border-border text-muted-foreground",
-	warning: "border-warning/40 bg-warning/15",
-	error: "border-destructive/30 bg-destructive/15 text-destructive",
-};
-
-const NOTICE_LABELS: Record<NoticeLevel, string> = {
-	info: "Info",
-	warning: "Warning",
-	error: "Error",
+const NOTICES: Record<NoticeLevel, { label: string; className: string }> = {
+	info: { label: "Info", className: "border-border text-muted-foreground" },
+	warning: { label: "Warning", className: "border-warning/40 bg-warning/15" },
+	error: {
+		label: "Error",
+		className: "border-destructive/30 bg-destructive/15 text-destructive",
+	},
 };
 
 /** What the kinds that the web UI doesn't render yet are called. */
@@ -126,10 +123,10 @@ function ItemBody({ item }: { readonly item: Item }) {
 					data-level={item.level}
 					className={cn(
 						"whitespace-pre-wrap break-words rounded-md border px-2 py-1 text-xs",
-						NOTICE_STYLES[item.level],
+						NOTICES[item.level].className,
 					)}
 				>
-					<span className="font-semibold">{NOTICE_LABELS[item.level]}: </span>
+					<span className="font-semibold">{NOTICES[item.level].label}: </span>
 					{item.text}
 				</p>
 			);

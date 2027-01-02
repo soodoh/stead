@@ -24,28 +24,31 @@ export interface ThreadLogView {
 	readonly error: string | undefined;
 }
 
+/** What a conversation shows before its first snapshot. */
+export const EMPTY_THREAD_LOG_VIEW: ThreadLogView = {
+	log: undefined,
+	hasOlder: false,
+	loadingOlder: false,
+	pageError: undefined,
+	error: undefined,
+};
+
 /** One conversation's subscription to a tail window of its Thread log. */
-export interface ThreadLogSession extends ExternalStore<ThreadLogView> {
+export interface ThreadLogSubscription extends ExternalStore<ThreadLogView> {
 	/** Asks for the items before the oldest held, unless there are none or they are on the way. */
 	loadOlder(): void;
 	/** Ends the subscription. */
 	close(): void;
 }
 
-/** A `ThreadLogSession` over one `Client`, fed the events of its subscription. */
-export class ClientThreadLogSession implements ThreadLogSession {
+/** A `ThreadLogSubscription` over one `Client`, fed the events of its subscription. */
+export class ClientThreadLogSubscription implements ThreadLogSubscription {
 	readonly subscriptionId: SubscriptionId;
 	private readonly client: Client;
 	private readonly onClose: () => void;
 	private readonly listeners = new Set<ExternalStoreListener>();
 	private closed = false;
-	private view: ThreadLogView = {
-		log: undefined,
-		hasOlder: false,
-		loadingOlder: false,
-		pageError: undefined,
-		error: undefined,
-	};
+	private view = EMPTY_THREAD_LOG_VIEW;
 
 	constructor(client: Client, threadId: ThreadId, onClose: () => void) {
 		this.client = client;

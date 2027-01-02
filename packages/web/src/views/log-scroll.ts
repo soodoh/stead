@@ -1,5 +1,6 @@
 import type { Item } from "@stead/client";
 import { type RefObject, useLayoutEffect, useRef, useState } from "react";
+import { isShownItem } from "../components/thread-items.tsx";
 
 /** How near the top, in pixels, asks for older items. */
 const NEAR_TOP = 200;
@@ -27,7 +28,6 @@ function rowOf(element: HTMLElement, itemId: string): HTMLElement | undefined {
 function rowIdFor(
 	items: readonly Item[],
 	targetId: string,
-	isShown: (item: Item) => boolean,
 ): string | undefined {
 	let item = items.find((candidate) => candidate.id === targetId);
 	while (item?.scope != null) {
@@ -42,14 +42,15 @@ function rowIdFor(
 		return undefined;
 	}
 	const at = items.indexOf(item);
-	return (items.slice(at).find(isShown) ?? items.slice(0, at).findLast(isShown))
-		?.id;
+	return (
+		items.slice(at).find(isShownItem) ??
+		items.slice(0, at).findLast(isShownItem)
+	)?.id;
 }
 
 export interface LogScrollOptions {
 	/** Every item held, or `undefined` before the first snapshot. */
 	readonly items: readonly Item[] | undefined;
-	readonly isShown: (item: Item) => boolean;
 	/** The item to open at, instead of the latest. */
 	readonly targetId: string | undefined;
 	readonly hasOlder: boolean;
@@ -71,7 +72,6 @@ export interface LogScroll {
  */
 export function useLogScroll({
 	items,
-	isShown,
 	targetId,
 	hasOlder,
 	loadingOlder,
@@ -96,14 +96,18 @@ export function useLogScroll({
 		const wanted = targetId ?? "";
 		if (placedAt.current !== wanted) {
 			const rowId =
-				targetId === undefined ? undefined : rowIdFor(items, targetId, isShown);
+				targetId === undefined ? undefined : rowIdFor(items, targetId);
 			const row = rowId === undefined ? undefined : rowOf(element, rowId);
 			if (row !== undefined) {
 				row.scrollIntoView({ block: "start" });
 				follows.current = showsBottom(element);
-			} else if (targetId !== undefined && hasOlder && !pageFailed) {
+			} else if (targetId !== undefined && hasOlder) {
+				// After a page failed it waits by the reason, to be asked to try again.
+				follows.current = false;
 				setShowsHead(false);
-				loadOlder();
+				if (!pageFailed) {
+					loadOlder();
+				}
 				return;
 			} else {
 				element.scrollTop = element.scrollHeight;

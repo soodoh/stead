@@ -3,6 +3,7 @@ import type {
 	EnvironmentIndexCacheSnapshot,
 	GitStatusRecord,
 	JsonValue,
+	Project,
 } from "@stead/client";
 
 function fieldsOf(
@@ -16,7 +17,7 @@ function fieldsOf(
 		: undefined;
 }
 
-function text(value: JsonValue | undefined): string | undefined {
+function nonBlank(value: unknown): string | undefined {
 	return typeof value === "string" && value.trim() !== "" ? value : undefined;
 }
 
@@ -37,8 +38,8 @@ export function threadSummary(
 		return undefined;
 	}
 	return {
-		title: text(fields.title),
-		projectId: text(fields.project_id),
+		title: nonBlank(fields.title),
+		projectId: nonBlank(fields.project_id),
 		readSeq: typeof fields.read_seq === "number" ? fields.read_seq : 0,
 	};
 }
@@ -48,9 +49,11 @@ export function projectName(
 	index: EnvironmentIndexCacheSnapshot,
 	projectId: string,
 ): string | undefined {
-	const fields = fieldsOf(index, "project", projectId);
-	const path = text(fields?.path)?.replace(/\/+$/, "");
-	return text(fields?.title) ?? text(path?.split("/").pop());
+	const project = fieldsOf(index, "project", projectId) as
+		| Partial<Project>
+		| undefined;
+	const path = nonBlank(project?.path)?.replace(/\/+$/, "");
+	return nonBlank(project?.title) ?? nonBlank(path?.split("/").pop());
 }
 
 /** The git status of a Thread's directory. */

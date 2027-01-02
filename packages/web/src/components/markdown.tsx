@@ -64,9 +64,13 @@ const PLUGINS = [remarkGfm];
 
 const COMPONENTS: Components = {
 	pre: ({ node: _, ...props }) => <CodeBlock {...props} />,
-	a: ({ node: _, ...props }) => (
-		<a {...props} target="_blank" rel="noreferrer" />
-	),
+	// A footnote's link stays in the page; any other opens apart from the app.
+	a: ({ node: _, ...props }) =>
+		props.href?.startsWith("#") ? (
+			<a {...props} />
+		) : (
+			<a {...props} target="_blank" rel="noreferrer" />
+		),
 	// Steady's Content Security Policy refuses images from elsewhere, so link to them.
 	img: ({ src, alt }) => (
 		<a
