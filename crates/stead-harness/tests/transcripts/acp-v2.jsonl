@@ -1,5 +1,5 @@
 {"launch":{"cwd":"/work"}}
-{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}}}}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
 {"stdout":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":2,"info":{"name":"new-agent","title":"New Agent","version":"1.2.3"},"capabilities":{"session":{"prompt":{"image":{}},"fork":{},"title":{},"systemPrompt":{}}}}}}
 {"stdin":{"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":"/work"}}}
 {"stdout":{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-v2","configOptions":[{"configId":"mode","name":"Mode","category":"mode","type":"select","currentValue":"default","options":[{"value":"default","name":"Ask"},{"value":"acceptEdits","name":"Accept Edits"},{"value":"bypassPermissions","name":"Full Access"},{"value":"plan","name":"Plan"}]},{"configId":"model","name":"Model","category":"model","type":"select","currentValue":"big-2","options":[{"value":"big-2","name":"Big"},{"value":"fast-2","name":"Fast"}]},{"configId":"effort","name":"Effort","category":"thought_level","type":"select","currentValue":"low","options":[{"value":"low","name":"Low"},{"value":"high","name":"High"}]}],"availableCommands":[{"type":"command","name":"review","description":"Review diff","input":{"type":"text","hint":"<ref>"}}]}}}
@@ -80,7 +80,7 @@
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v2","update":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled","background":null}}}}
 {"eof":true}
 {"launch":{"cwd":"/work","session_id":"sess-v2"}}
-{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}}}}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
 {"stdout":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":2,"info":{"name":"new-agent","title":"New Agent","version":"1.2.3"},"capabilities":{"session":{"prompt":{"image":{}},"fork":{}}}}}}
 {"stdin":{"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"sess-v2","cwd":"/work"}}}
 {"command":{"id":"cmd-4","type":"prompt","content":[{"type":"text","text":"Go on"}]}}
@@ -90,7 +90,7 @@
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v2","update":{"sessionUpdate":"agent_message_chunk","messageId":"agent-2","content":{"type":"text","text":"Going"}}}}}
 {"eof":true}
 {"launch":{"cwd":"/work","fork_from":"sess-v2","fork_at":{"kind":"acp_message_id","value":"agent-1"}}}
-{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}}}}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
 {"stdout":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":2,"info":{"name":"new-agent","title":"New Agent","version":"1.2.3"},"capabilities":{"session":{"fork":{}}}}}}
 {"stdin":{"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"sess-v2","cwd":"/work","replayFrom":{"type":"start"}}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v2","update":{"sessionUpdate":"agent_message","messageId":"agent-1","content":[{"type":"text","text":"Running them. Done."}]}}}}
