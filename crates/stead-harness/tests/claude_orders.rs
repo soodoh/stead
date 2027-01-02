@@ -36,7 +36,8 @@ use stead_harness::adapter::{Adapter, AdapterOutput, StateBlob};
 use stead_harness::claude::ClaudeAdapter;
 use stead_harness::command::{Command, CommandBody, CommandId, ContentBlock};
 use stead_harness::event::{
-    Anchor, Event, EventKind, NativeSessionId, SwitchCause, TurnOutcome, WithdrawalOutcome,
+    Anchor, Event, EventKind, NativeSessionId, SwitchCause, TurnCause, TurnOutcome,
+    WithdrawalOutcome,
 };
 use stead_harness::model_option::{
     DeclaredModelOptions, ModelOption, ModelOptionValue, ReportedModelOption,
@@ -327,12 +328,26 @@ enum ResultUuids {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResultKind {
-    Success { uuids: ResultUuids, fast: InitFast },
-    Interrupted { uuids: ResultUuids },
-    Error { uuids: ResultUuids, fast: InitFast },
-    UnstartedError { uuids: ResultUuids, fast: InitFast },
+    Success {
+        uuids: ResultUuids,
+        fast: InitFast,
+    },
+    Interrupted {
+        uuids: ResultUuids,
+    },
+    Error {
+        uuids: ResultUuids,
+        fast: InitFast,
+    },
+    UnstartedError {
+        uuids: ResultUuids,
+        fast: InitFast,
+        from_task: bool,
+    },
     EmptyTask,
-    ClearDone { is_error: bool },
+    ClearDone {
+        is_error: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -430,7 +445,7 @@ impl Coverage {
 }
 
 // ---------------------------------------------------------------------------
-// Reference Model & Wire Harness
+// Reference Model & Order Driver
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,9 +606,9 @@ impl Violation {
     }
 }
 
-/// Reference model and simulated Claude harness state paired with [`ClaudeAdapter`].
+/// Reference model and simulated Claude wire state paired with [`ClaudeAdapter`].
 #[derive(Debug, Clone)]
-struct Harness {
+struct OrderDriver {
     adapter: ClaudeAdapter,
     next_cmd_seq: u64,
     session_seq: u32,
@@ -649,7 +664,9 @@ struct Harness {
     uuid_to_slot: BTreeMap<String, u8>,
     turn_active: bool,
     turn_initialized: bool,
+    next_turn_is_message: bool,
     saw_api_retry_this_turn: bool,
+    saw_wakeup_this_turn: bool,
     wake_ups: BTreeSet<u8>,
     turn_prompts: ModelTurnPrompts,
     clearing_msg: Option<u8>,
@@ -659,7 +676,7 @@ struct Harness {
     coverage: Coverage,
 }
 
-impl Harness {
+impl OrderDriver {
     fn new(cfg: InitConfig) -> Self {
         let mut adapter = ClaudeAdapter::new(NativeSessionId::new(common::SESSION));
         let [init_req, fixed_req, usage_req, settings_req] = common::startup(&mut adapter);
@@ -690,7 +707,7 @@ impl Harness {
             (FastMode::Off, None)
         };
 
-        let mut harness = Self {
+        let mut driver = Self {
             adapter,
             next_cmd_seq: 0,
             session_seq: 0,
@@ -731,7 +748,9 @@ impl Harness {
             uuid_to_slot: BTreeMap::new(),
             turn_active: false,
             turn_initialized: false,
+            next_turn_is_message: false,
             saw_api_retry_this_turn: false,
+            saw_wakeup_this_turn: false,
             wake_ups: BTreeSet::new(),
             turn_prompts: ModelTurnPrompts::Unknown,
             clearing_msg: None,
@@ -740,14 +759,14 @@ impl Harness {
         };
 
         if cfg.start_ready {
-            harness
+            driver
                 .apply_step(Step::AnswerStartupInit, None)
                 .expect("start_ready init");
-            harness
+            driver
                 .apply_step(Step::AnswerStartupSettings, None)
                 .expect("start_ready settings");
         }
-        harness
+        driver
     }
 
     fn next_cmd_id(&mut self) -> CommandId {
@@ -1086,6 +1105,7 @@ impl Harness {
         .then_some(self.in_flight_op)
         .flatten();
         let step_expectation = self.pre_step_expectation(step);
+        let expected_turn_started = self.expected_turn_started_cause(step);
 
         // Track unread steers that MUST survive an unrelated `num_turns: 0` error result.
         let unread_before_unstarted_error = self.unrelated_unread_slots_for_step(step);
@@ -1136,6 +1156,7 @@ impl Harness {
             &outputs,
             turn_in_progress_before,
             step_expectation,
+            expected_turn_started,
         )?;
 
         // Bidirectional RefreshFastMode contract after `list_models` during `SetModel`:
@@ -1190,6 +1211,10 @@ impl Harness {
         match step {
             Step::SetModel(_)
                 if turn_in_progress_before
+                    && self.startup_done
+                    && self.in_flight_op.is_none()
+                    && self.deferred.is_empty()
+                    && !self.needs_rewind_restart()
                     && self.adapter_should_preserve_fast()
                     && !self.turn_active
                     && !self.turn_initialized
@@ -1199,13 +1224,23 @@ impl Harness {
             }
             Step::SetFast(_)
                 if turn_in_progress_before
+                    && self.startup_done
+                    && self.in_flight_op.is_none()
+                    && self.deferred.is_empty()
+                    && !self.needs_rewind_restart()
                     && !self.turn_active
                     && !self.turn_initialized
                     && self.has_pending_prompts() =>
             {
                 self.coverage.pre_echo_deferral += 1;
             }
-            Step::SetUltracode(_) if turn_in_progress_before && self.startup_done => {
+            Step::SetUltracode(_)
+                if turn_in_progress_before
+                    && self.startup_done
+                    && self.in_flight_op.is_none()
+                    && self.deferred.is_empty()
+                    && !self.needs_rewind_restart() =>
+            {
                 self.coverage.ultracode_mid_turn += 1;
             }
             Step::Compact(_) => {
@@ -1230,7 +1265,10 @@ impl Harness {
                 self.coverage.init_omitting_user_message_uuids += 1;
             }
             Step::Steer(_)
-                if turn_in_progress_before && self.startup_done && self.in_flight_op.is_none() =>
+                if turn_in_progress_before
+                    && self.startup_done
+                    && self.in_flight_op.is_none()
+                    && !self.needs_rewind_restart() =>
             {
                 let has_barrier = self.deferred.iter().any(|c| c.kind.is_steer_barrier());
                 if has_barrier {
@@ -1240,25 +1278,39 @@ impl Harness {
                 }
             }
             Step::Interrupt => {
-                // Check `[Prompt, SetFast, Interrupt]` queued during startup or settings-in-flight.
-                let has_prompt = self
+                // Check `[Prompt, SetFast, Interrupt]` queued during startup or settings-in-flight
+                // (strict ordering `prompt_pos < fast_pos`, no rewind restart pending, and no
+                // later barrier blocking `Interrupt`).
+                let prompt_pos = self
                     .deferred
                     .iter()
-                    .any(|c| matches!(c.kind, QueuedKind::Prompt(_)));
-                let has_fast = self
-                    .deferred
-                    .iter()
-                    .any(|c| matches!(c.kind, QueuedKind::SetFast(_)));
-                if !turn_in_progress_before && has_prompt && has_fast {
+                    .position(|c| matches!(c.kind, QueuedKind::Prompt(_)));
+                let fast_pos = prompt_pos.and_then(|p| {
+                    self.deferred
+                        .iter()
+                        .skip(p + 1)
+                        .position(|c| matches!(c.kind, QueuedKind::SetFast(_)))
+                        .map(|offset| p + 1 + offset)
+                });
+                if !turn_in_progress_before
+                    && !self.needs_rewind_restart()
+                    && let Some(f) = fast_pos
+                    && !self
+                        .deferred
+                        .iter()
+                        .skip(f + 1)
+                        .any(|c| c.kind.is_barrier())
+                {
                     self.coverage.prompt_set_model_option_interrupt_queueing += 1;
                 }
             }
-            Step::Result(ResultKind::UnstartedError { .. }) => {
-                if self.saw_api_retry_this_turn {
+            Step::Result(ResultKind::UnstartedError { from_task, .. }) => {
+                if self.saw_api_retry_this_turn && !from_task {
                     self.coverage.api_retry_to_unstarted_error += 1;
                 }
-                if (!self.wake_ups.is_empty()
-                    || matches!(self.turn_prompts, ModelTurnPrompts::NoMessages))
+                if self.saw_wakeup_this_turn
+                    && !from_task
+                    && matches!(self.turn_prompts, ModelTurnPrompts::NoMessages)
                     && self.has_unread_pending_prompt()
                 {
                     self.coverage.wakeup_with_unread_steer += 1;
@@ -1299,7 +1351,7 @@ impl Harness {
                     self.coverage.withdrawn_too_late_replay_correlation += 1;
                 }
             }
-            Step::Withdraw(slot) => {
+            Step::Withdraw(slot) if !self.needs_rewind_restart() => {
                 if let Some(pos) = self
                     .deferred
                     .iter()
@@ -1322,17 +1374,21 @@ impl Harness {
     /// Returns the slots of `PendingUnread` messages that MUST survive an unrelated `num_turns: 0`
     /// error `result` executed by `step`.
     fn unrelated_unread_slots_for_step(&self, step: Step) -> Vec<u8> {
-        let Step::Result(ResultKind::UnstartedError { uuids, .. }) = step else {
+        let Step::Result(ResultKind::UnstartedError {
+            uuids, from_task, ..
+        }) = step
+        else {
             return Vec::new();
         };
         let mut effective_prompts = self.turn_prompts.clone();
         for slot in self.resolve_result_slots(uuids) {
             effective_prompts.record_slot(slot);
         }
-        let protects_unread = match &effective_prompts {
-            ModelTurnPrompts::NoMessages | ModelTurnPrompts::Messages(_) => true,
-            ModelTurnPrompts::Unknown => self.has_read_pending_prompt(),
-        };
+        let protects_unread = from_task
+            || match &effective_prompts {
+                ModelTurnPrompts::NoMessages | ModelTurnPrompts::Messages(_) => true,
+                ModelTurnPrompts::Unknown => self.has_read_pending_prompt(),
+            };
         if !protects_unread {
             return Vec::new();
         }
@@ -1625,32 +1681,15 @@ impl Harness {
                 } else {
                     self.claude_fast_reason
                 };
-                let mut resp = json!({
-                    "models": wire_models(),
-                    "fast_mode_state": self.claude_fast_mode.wire(),
-                });
-                if let Some(reason) = self.claude_fast_reason {
-                    resp["fast_mode_disabled_reason"] = json!(reason.wire());
-                }
-                control_ok(&req.request_id, resp)
+                refresh_fast_response(
+                    &req.request_id,
+                    self.claude_fast_mode,
+                    self.claude_fast_reason,
+                )
             }
             (SettingsReqKind::RefreshFastMode, SettingsReply::RefreshFast(spec)) => {
-                self.claude_fast_mode = spec.mode();
-                self.claude_fast_reason = spec.reason();
-                self.adapter_fast_mode = spec.mode();
-                self.adapter_fast_reason = if spec.mode() == FastMode::On {
-                    None
-                } else {
-                    spec.reason()
-                };
-                let mut resp = json!({
-                    "models": wire_models(),
-                    "fast_mode_state": spec.mode().wire(),
-                });
-                if let Some(reason) = spec.reason() {
-                    resp["fast_mode_disabled_reason"] = json!(reason.wire());
-                }
-                control_ok(&req.request_id, resp)
+                self.apply_turn_fast(spec);
+                refresh_fast_response(&req.request_id, spec.mode(), spec.reason())
             }
             (SettingsReqKind::ListModels, SettingsReply::Refused) => {
                 self.finish_list_models_state();
@@ -1783,6 +1822,7 @@ impl Harness {
             WakeupEvent::Started => {
                 if !self.turn_active {
                     self.wake_ups.insert(slot);
+                    self.saw_wakeup_this_turn = true;
                     if !self.turn_initialized
                         && matches!(self.turn_prompts, ModelTurnPrompts::Unknown)
                     {
@@ -1822,9 +1862,11 @@ impl Harness {
             && !self.turn_active
             && !self.turn_initialized
             && self.wake_ups.is_empty()
-            && matches!(self.turn_prompts, ModelTurnPrompts::NoMessages)
         {
-            self.turn_prompts = ModelTurnPrompts::Unknown;
+            self.saw_wakeup_this_turn = false;
+            if matches!(self.turn_prompts, ModelTurnPrompts::NoMessages) {
+                self.turn_prompts = ModelTurnPrompts::Unknown;
+            }
         }
     }
 
@@ -1861,7 +1903,10 @@ impl Harness {
             }
         };
         if let InitFast::Set(spec) = fast {
-            if spec == FastSpec::Off && self.adapter_fast_reason.is_some() {
+            if spec == FastSpec::Off
+                && self.adapter_model.supports_fast()
+                && self.adapter_fast_reason.is_some()
+            {
                 self.coverage.stale_fast_reason_cleared_on_off += 1;
             }
             init["fast_mode_state"] = json!(spec.mode().wire());
@@ -1880,6 +1925,7 @@ impl Harness {
         }
 
         if !self.turn_active {
+            self.next_turn_is_message = takes_messages;
             self.turn_prompts = if takes_messages {
                 ModelTurnPrompts::Messages(read_slots.into_iter().collect())
             } else if !self.wake_ups.is_empty() || !self.has_read_pending_prompt() {
@@ -1915,9 +1961,8 @@ impl Harness {
     fn do_api_retry(&mut self) -> Vec<AdapterOutput> {
         if !self.turn_active {
             self.turn_active = true;
-            if matches!(self.turn_prompts, ModelTurnPrompts::NoMessages)
-                || (!self.wake_ups.is_empty() && !self.has_read_pending_prompt())
-            {
+            let is_message = std::mem::take(&mut self.next_turn_is_message);
+            if !is_message {
                 self.wake_ups.clear();
             }
         }
@@ -1993,7 +2038,10 @@ impl Harness {
             msg.is_withdrawing = false;
         } else {
             self.clearing_msg = None;
-            self.turn_active = true;
+            if !self.turn_active {
+                self.turn_active = true;
+                self.next_turn_is_message = false;
+            }
             self.turn_prompts.record_slot(slot);
             let msg = self.msgs.get_mut(&slot).unwrap();
             msg.phase = MsgPhase::Echoed;
@@ -2031,8 +2079,10 @@ impl Harness {
                     msg.is_withdrawing = false;
                 }
                 self.turn_initialized = false;
+                self.next_turn_is_message = false;
                 self.turn_prompts = ModelTurnPrompts::Unknown;
                 self.saw_api_retry_this_turn = false;
+                self.saw_wakeup_this_turn = !self.wake_ups.is_empty();
                 self.clear_cancelled_read_messages();
                 json!({
                     "type": "result",
@@ -2045,8 +2095,10 @@ impl Harness {
             }
             ResultKind::EmptyTask => {
                 self.turn_initialized = false;
+                self.next_turn_is_message = false;
                 self.turn_prompts = ModelTurnPrompts::Unknown;
                 self.saw_api_retry_this_turn = false;
+                self.saw_wakeup_this_turn = !self.wake_ups.is_empty();
                 json!({
                     "type": "result",
                     "subtype": "success",
@@ -2058,13 +2110,23 @@ impl Harness {
             }
             ResultKind::Success { uuids, fast }
             | ResultKind::Error { uuids, fast }
-            | ResultKind::UnstartedError { uuids, fast } => {
+            | ResultKind::UnstartedError { uuids, fast, .. } => {
                 let is_error = !matches!(kind, ResultKind::Success { .. });
                 let is_unstarted = matches!(kind, ResultKind::UnstartedError { .. });
+                let from_task = matches!(
+                    kind,
+                    ResultKind::UnstartedError {
+                        from_task: true,
+                        ..
+                    }
+                );
                 let num_turns = if is_unstarted { 0 } else { 1 };
                 let result_slots = self.resolve_result_slots(uuids);
                 if let InitFast::Set(spec) = fast {
-                    if spec == FastSpec::Off && self.adapter_fast_reason.is_some() {
+                    if spec == FastSpec::Off
+                        && self.adapter_model.supports_fast()
+                        && self.adapter_fast_reason.is_some()
+                    {
                         self.coverage.stale_fast_reason_cleared_on_off += 1;
                     }
                     self.apply_turn_fast(spec);
@@ -2082,6 +2144,9 @@ impl Harness {
                     res["result"] = json!("done");
                     res["terminal_reason"] = json!("completed");
                 }
+                if from_task {
+                    res["origin"] = json!({"kind": "task-notification", "runId": "run-1"});
+                }
                 self.attach_result_uuids(&mut res, uuids, &result_slots);
                 if let InitFast::Set(spec) = fast {
                     res["fast_mode_state"] = json!(spec.mode().wire());
@@ -2089,7 +2154,7 @@ impl Harness {
                         res["fast_mode_disabled_reason"] = json!(reason.wire());
                     }
                 }
-                self.finish_model_turn(is_unstarted, &result_slots);
+                self.finish_model_turn(is_unstarted, from_task, &result_slots);
                 res
             }
             ResultKind::Interrupted { uuids } => {
@@ -2103,7 +2168,7 @@ impl Harness {
                     "session_id": self.current_session,
                 });
                 self.attach_result_uuids(&mut res, uuids, &result_slots);
-                self.finish_model_turn(false, &result_slots);
+                self.finish_model_turn(false, false, &result_slots);
                 res
             }
         };
@@ -2127,14 +2192,17 @@ impl Harness {
         }
     }
 
-    fn finish_model_turn(&mut self, is_unstarted_error: bool, result_slots: &[u8]) {
-        if !self.turn_active {
-            // `finish_turn` calls `ensure_turn(None)`, which consumes `Harness` wake_ups.
-            if matches!(self.turn_prompts, ModelTurnPrompts::NoMessages)
-                || !self.wake_ups.is_empty()
-            {
-                self.wake_ups.clear();
-            }
+    fn finish_model_turn(
+        &mut self,
+        is_unstarted_error: bool,
+        from_task: bool,
+        result_slots: &[u8],
+    ) {
+        let is_message = std::mem::take(&mut self.next_turn_is_message);
+        if !self.turn_active && !from_task && !is_message {
+            // `finish_turn` calls `refine_from_result` then `ensure_turn(None)`, which consumes
+            // `TurnCause::Harness` wake_ups only when the Turn is neither a Message nor BackgroundWork Turn.
+            self.wake_ups.clear();
         }
         let mut prompts = std::mem::replace(&mut self.turn_prompts, ModelTurnPrompts::Unknown);
         for &slot in result_slots {
@@ -2143,19 +2211,20 @@ impl Harness {
         self.turn_active = false;
         self.turn_initialized = false;
         self.saw_api_retry_this_turn = false;
+        self.saw_wakeup_this_turn = !self.wake_ups.is_empty();
 
         match prompts {
             ModelTurnPrompts::Messages(slots) => {
                 for slot in slots {
                     self.settle_model_msg(slot);
                 }
-                if is_unstarted_error {
+                if is_unstarted_error && !from_task {
                     self.settle_read_model_msgs();
                 }
             }
             ModelTurnPrompts::NoMessages => {}
             ModelTurnPrompts::Unknown => {
-                if is_unstarted_error && !self.settle_read_model_msgs() {
+                if is_unstarted_error && !from_task && !self.settle_read_model_msgs() {
                     let all_pending: Vec<u8> = self
                         .msgs
                         .values()
@@ -2304,6 +2373,40 @@ impl Harness {
         }
     }
 
+    fn expected_turn_started_cause(&self, step: Step) -> Option<TurnCause> {
+        if self.turn_active {
+            return None;
+        }
+        match step {
+            Step::ApiRetry => Some(if self.next_turn_is_message {
+                TurnCause::Message
+            } else {
+                TurnCause::Harness
+            }),
+            Step::UserEcho { msg, .. } if self.clearing_msg != Some(msg) => {
+                Some(TurnCause::Message)
+            }
+            Step::Result(ResultKind::UnstartedError {
+                from_task: true, ..
+            }) => Some(TurnCause::BackgroundWork {
+                finished: Vec::new(),
+            }),
+            Step::Result(
+                ResultKind::Success { .. }
+                | ResultKind::Interrupted { .. }
+                | ResultKind::Error { .. }
+                | ResultKind::UnstartedError {
+                    from_task: false, ..
+                },
+            ) => Some(if self.next_turn_is_message {
+                TurnCause::Message
+            } else {
+                TurnCause::Harness
+            }),
+            _ => None,
+        }
+    }
+
     /// Inspects every [`AdapterOutput`] emitted by a step, updates wire-tracking state, and
     /// checks Turn-end safety, replay correlation, withdrawal outcomes, and option-report rules.
     fn observe_and_check_outputs(
@@ -2313,6 +2416,7 @@ impl Harness {
         outputs: &[AdapterOutput],
         turn_in_progress_before: bool,
         expectation: StepExpectation,
+        expected_turn_started: Option<TurnCause>,
     ) -> Result<(), Violation> {
         let step_started_turn = matches!(step, Step::Init { .. } | Step::ApiRetry)
             || (matches!(step, Step::UserEcho { .. })
@@ -2354,6 +2458,7 @@ impl Harness {
         let mut saw_cancel_write_for: Option<u8> = None;
         let mut saw_user_message = false;
         let mut saw_turn_started = false;
+        let mut saw_turn_started_cause: Option<TurnCause> = None;
         let mut saw_turn_finished = false;
         let mut saw_withdrawal: Option<(CommandId, WithdrawalOutcome)> = None;
 
@@ -2422,7 +2527,18 @@ impl Harness {
                 AdapterOutput::Event { event } => {
                     match &event.kind {
                         EventKind::UserMessage { .. } => saw_user_message = true,
-                        EventKind::TurnStarted { .. } => saw_turn_started = true,
+                        EventKind::TurnStarted { cause } => {
+                            if saw_turn_started {
+                                return Err(Violation::new(
+                                    step_index,
+                                    format!(
+                                        "duplicate TurnStarted emitted in {step:?}: {outputs:?}"
+                                    ),
+                                ));
+                            }
+                            saw_turn_started = true;
+                            saw_turn_started_cause = Some(cause.clone());
+                        }
                         EventKind::TurnFinished { .. } => saw_turn_finished = true,
                         EventKind::SteerWithdrawalFinished { steer, outcome } => {
                             saw_withdrawal = Some((steer.clone(), *outcome));
@@ -2445,6 +2561,15 @@ impl Harness {
                     ));
                 }
             }
+        }
+
+        if saw_turn_started_cause != expected_turn_started {
+            return Err(Violation::new(
+                step_index,
+                format!(
+                    "TurnStarted cause mismatch on {step:?}: expected {expected_turn_started:?}, got {saw_turn_started_cause:?}"
+                ),
+            ));
         }
 
         match expectation {
@@ -2815,6 +2940,15 @@ impl Harness {
                 return Ok(());
             }
             if let Some(on) = settings["fastMode"].as_bool() {
+                if turn_now {
+                    return Err(Violation::new(
+                        step_index,
+                        format!(
+                            "protocol fastMode:{on} written while Turn is in progress (step={step:?}, in_flight={:?})",
+                            self.in_flight_op
+                        ),
+                    ));
+                }
                 if !on
                     || !matches!(
                         self.in_flight_op,
@@ -3596,6 +3730,21 @@ fn control_err(request_id: &str, error: &str) -> Value {
     })
 }
 
+fn refresh_fast_response(
+    request_id: &str,
+    mode: FastMode,
+    reason: Option<DisabledReason>,
+) -> Value {
+    let mut resp = json!({
+        "models": wire_models(),
+        "fast_mode_state": mode.wire(),
+    });
+    if let Some(reason) = reason {
+        resp["fast_mode_disabled_reason"] = json!(reason.wire());
+    }
+    control_ok(request_id, resp)
+}
+
 // ---------------------------------------------------------------------------
 // Runner, Restart Equivalence, and Delta Minimizer
 // ---------------------------------------------------------------------------
@@ -3607,17 +3756,48 @@ fn run_history(
     steps: &[Step],
     restart_every_step: bool,
 ) -> Result<(Coverage, StepTrace), Violation> {
-    let mut harness = Harness::new(cfg);
+    let mut driver = OrderDriver::new(cfg);
     let mut trace = Vec::with_capacity(steps.len());
     for (idx, &step) in steps.iter().enumerate() {
-        let outputs = harness.apply_step(step, Some(idx))?;
+        let outputs = driver.apply_step(step, Some(idx))?;
         if restart_every_step && step != Step::Restart {
-            harness.do_restart(Some(idx))?;
+            driver.do_restart(Some(idx))?;
         }
-        trace.push((outputs, harness.adapter.held_commands()));
+        trace.push((outputs, driver.adapter.held_commands()));
     }
-    harness.drain_and_verify()?;
-    Ok((harness.coverage, trace))
+    driver.drain_and_verify()?;
+    Ok((driver.coverage, trace))
+}
+
+/// Runs `steps` only if every step is valid (`allows`), returning `None` for invalid shrink
+/// candidates and `Some(Result<StepTrace, Violation>)` for valid ones.
+fn try_run_valid_history(
+    cfg: InitConfig,
+    steps: &[Step],
+    restart_every_step: bool,
+) -> Option<Result<StepTrace, Violation>> {
+    let mut driver = OrderDriver::new(cfg);
+    let mut trace = Vec::with_capacity(steps.len());
+    for (idx, &step) in steps.iter().enumerate() {
+        if !driver.allows(step) {
+            return None;
+        }
+        let outputs = match driver.apply_step(step, Some(idx)) {
+            Ok(outputs) => outputs,
+            Err(v) => return Some(Err(v)),
+        };
+        if restart_every_step
+            && step != Step::Restart
+            && let Err(v) = driver.do_restart(Some(idx))
+        {
+            return Some(Err(v));
+        }
+        trace.push((outputs, driver.adapter.held_commands()));
+    }
+    match driver.drain_and_verify() {
+        Ok(()) => Some(Ok(trace)),
+        Err(v) => Some(Err(v)),
+    }
 }
 
 /// Checks whether a candidate shortened step sequence is valid (`allows` every step) and still
@@ -3627,36 +3807,13 @@ fn reproduces_failure(
     steps: &[Step],
     restart_every_step: bool,
 ) -> Option<Violation> {
-    let mut harness = Harness::new(cfg);
-    for (idx, &step) in steps.iter().enumerate() {
-        if !harness.allows(step) {
-            return None;
-        }
-        if let Err(v) = harness.apply_step(step, Some(idx)) {
-            return Some(v);
-        }
-        if restart_every_step
-            && step != Step::Restart
-            && let Err(v) = harness.do_restart(Some(idx))
-        {
-            return Some(v);
-        }
-    }
-    harness.drain_and_verify().err()
+    try_run_valid_history(cfg, steps, restart_every_step).and_then(Result::err)
 }
 
 /// Checks whether a candidate shortened step sequence is valid and produces different outputs
 /// between uninterrupted and restart-every-step execution (or fails on restart-every-step).
 fn reproduces_restart_divergence(cfg: InitConfig, steps: &[Step]) -> Option<Violation> {
-    let mut probe = Harness::new(cfg);
-    for &step in steps {
-        if !probe.allows(step) {
-            return None;
-        }
-        probe.apply_step(step, None).ok()?;
-    }
-    probe.drain_and_verify().ok()?;
-    let (_, uninterrupted) = run_history(cfg, steps, false).ok()?;
+    let uninterrupted = try_run_valid_history(cfg, steps, false)?.ok()?;
     match run_history(cfg, steps, true) {
         Err(v) => Some(v),
         Ok((_, restarted)) if restarted != uninterrupted => Some(Violation::new(
@@ -3858,8 +4015,12 @@ fn fmt_step(step: Step) -> String {
             fmt_result_uuids(uuids),
             fmt_init_fast(fast)
         ),
-        Step::Result(ResultKind::UnstartedError { uuids, fast }) => format!(
-            "Step::Result(ResultKind::UnstartedError {{ uuids: {}, fast: {} }})",
+        Step::Result(ResultKind::UnstartedError {
+            uuids,
+            fast,
+            from_task,
+        }) => format!(
+            "Step::Result(ResultKind::UnstartedError {{ uuids: {}, fast: {}, from_task: {from_task} }})",
             fmt_result_uuids(uuids),
             fmt_init_fast(fast)
         ),
@@ -4008,9 +4169,9 @@ fn enumerated_deferral_cases() -> Vec<(InitConfig, Vec<Step>)> {
         }
     }
 
-    // 2. Queued behind an in-flight `SetEffort` (both while idle and while mid-Turn), plus
-    //    withdrawing a deferred `Prompt` barrier AFTER `SetEffort` flushes `Prompt(0)` so a
-    //    trailing `Interrupt` or `Steer` behind a Turn-end settings command unblocks immediately.
+    // 2. Queued behind an idle in-flight `SetEffort`, plus withdrawing a deferred `Prompt`
+    //    barrier AFTER `SetEffort` flushes `Prompt(0)` so a trailing `Interrupt` or `Steer`
+    //    behind a Turn-end settings command unblocks immediately.
     let behind_effort_idle: &[&[Step]] = &[
         &[Prompt(0), SetFast(false), Interrupt],
         &[
@@ -4126,8 +4287,8 @@ fn enumerated_deferral_cases() -> Vec<(InitConfig, Vec<Step>)> {
     ));
 
     // 3. Mid-Turn barrier matrix across fast states (On, Cooldown, OffReason, Off) and barriers
-    //    (none, Prompt, Compact, FreshSession) with both direct arrival and behind in-flight
-    //    SetEffort / SetUltracode.
+    //    (none, Prompt, Compact, FreshSession), both arriving directly (pre-echo and post-echo)
+    //    and queued behind an in-flight mid-Turn `SetEffort` or `SetUltracode`.
     for fast in [
         FastSpec::On,
         FastSpec::Cooldown,
@@ -4156,6 +4317,27 @@ fn enumerated_deferral_cases() -> Vec<(InitConfig, Vec<Step>)> {
                 steps.push(Steer(2));
                 steps.push(Interrupt);
                 steps.push(Restart);
+                cases.push((InitConfig::ready(ModelKind::OpusFast, fast), steps));
+            }
+            // Mid-Turn queued behind an in-flight `SetEffort` or `SetUltracode`.
+            for in_flight in [SetEffort(Effort::Low), SetUltracode(true)] {
+                let mut steps = vec![
+                    Prompt(0),
+                    UserEcho {
+                        msg: 0,
+                        joined: false,
+                    },
+                    in_flight,
+                    SetModel(ModelKind::FableFast),
+                ];
+                if let Some(b) = barrier {
+                    steps.push(b);
+                }
+                steps.push(Steer(2));
+                steps.push(Interrupt);
+                steps.push(Restart);
+                steps.push(AnswerSettings(SettingsReply::Ok));
+                steps.push(AnswerSettings(SettingsReply::Ok));
                 cases.push((InitConfig::ready(ModelKind::OpusFast, fast), steps));
             }
         }
@@ -4275,6 +4457,7 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
                     steps.push(Result(ResultKind::UnstartedError {
                         uuids: ResultUuids::None,
                         fast: InitFast::Omit,
+                        from_task: false,
                     }));
                     cases.push((cfg, steps));
                 }
@@ -4297,11 +4480,13 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
                     steps.push(Result(ResultKind::UnstartedError {
                         uuids: ResultUuids::None,
                         fast: InitFast::Omit,
+                        from_task: false,
                     }));
                 } else {
                     steps.push(Result(ResultKind::UnstartedError {
                         uuids: ResultUuids::None,
                         fast: InitFast::Omit,
+                        from_task: false,
                     }));
                     steps.push(Lifecycle(0, lc));
                 }
@@ -4337,6 +4522,7 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
                     Result(ResultKind::UnstartedError {
                         uuids: ResultUuids::None,
                         fast: InitFast::Omit,
+                        from_task: false,
                     }),
                 ],
             ));
@@ -4390,6 +4576,7 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
                     Result(ResultKind::UnstartedError {
                         uuids: ResultUuids::None,
                         fast: InitFast::Omit,
+                        from_task: false,
                     }),
                 ],
             ));
@@ -4414,6 +4601,7 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
             Result(ResultKind::UnstartedError {
                 uuids: ResultUuids::None,
                 fast: InitFast::Omit,
+                from_task: false,
             }),
         ],
     ));
@@ -4435,6 +4623,7 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
                 Result(ResultKind::UnstartedError {
                     uuids: ResultUuids::None,
                     fast: InitFast::Omit,
+                    from_task: false,
                 }),
             ],
         ));
@@ -4454,6 +4643,7 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
                 Result(ResultKind::UnstartedError {
                     uuids: ResultUuids::None,
                     fast: InitFast::Omit,
+                    from_task: false,
                 }),
             ],
         ));
@@ -4470,6 +4660,7 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
             Result(ResultKind::UnstartedError {
                 uuids: ResultUuids::None,
                 fast: InitFast::Omit,
+                from_task: false,
             }),
         ],
     ));
@@ -4496,6 +4687,7 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
             Result(ResultKind::UnstartedError {
                 uuids: ResultUuids::None,
                 fast: InitFast::Omit,
+                from_task: false,
             }),
         ]);
         cases.push((cfg, steps));
@@ -4513,6 +4705,74 @@ fn enumerated_lifecycle_and_turn_prompts_cases() -> Vec<(InitConfig, Vec<Step>)>
             SetFast(false),
             Restart,
             Result(ResultKind::EmptyTask),
+        ],
+    ));
+    // 2g. Message Turn (`Init(ReadPrompts)`) with a pending wake-up must NOT clear `wake_ups`
+    //     (both directly on `Result(Error)` and via `Cancelled -> ApiRetry -> Result(Error)`),
+    //     so a subsequent `Init(Omitted) -> UnstartedError` still treats the wake-up as pending.
+    for via_api_retry in [false, true] {
+        let mut steps = vec![
+            Wakeup(0, WakeupEvent::Started),
+            Prompt(0),
+            Lifecycle(0, MsgLifecycle::Started),
+            Init {
+                uuids: InitUuids::ReadPrompts,
+                fast: InitFast::Omit,
+                new_session: false,
+            },
+        ];
+        if via_api_retry {
+            steps.push(Lifecycle(0, MsgLifecycle::Cancelled));
+            steps.push(ApiRetry);
+        }
+        steps.extend_from_slice(&[
+            Restart,
+            Result(ResultKind::Error {
+                uuids: ResultUuids::None,
+                fast: InitFast::Omit,
+            }),
+            Prompt(1),
+            Lifecycle(1, MsgLifecycle::Started),
+            Init {
+                uuids: InitUuids::Omitted,
+                fast: InitFast::Omit,
+                new_session: false,
+            },
+            Restart,
+            Result(ResultKind::UnstartedError {
+                uuids: ResultUuids::None,
+                fast: InitFast::Omit,
+                from_task: false,
+            }),
+        ]);
+        cases.push((cfg, steps));
+    }
+    // 2h. Background task `num_turns: 0` error (`origin: task-notification`) with `TurnPrompts::Unknown`
+    //     must preserve unread prompts and pending wake-ups (`!from_task` + `refine_from_result`).
+    cases.push((
+        cfg,
+        vec![
+            Prompt(0),
+            SetFast(false),
+            Restart,
+            Result(ResultKind::UnstartedError {
+                uuids: ResultUuids::None,
+                fast: InitFast::Omit,
+                from_task: true,
+            }),
+        ],
+    ));
+    cases.push((
+        cfg,
+        vec![
+            Wakeup(0, WakeupEvent::Started),
+            Prompt(0),
+            Restart,
+            Result(ResultKind::UnstartedError {
+                uuids: ResultUuids::None,
+                fast: InitFast::Omit,
+                from_task: true,
+            }),
         ],
     ));
 
@@ -4822,7 +5082,7 @@ fn generate_seeded_case(rng: &mut Rng, max_steps: usize) -> (InitConfig, Vec<Ste
         start_ready,
     };
 
-    let mut sim = Harness::new(cfg);
+    let mut sim = OrderDriver::new(cfg);
     let mut steps = Vec::with_capacity(max_steps);
     let mut next_msg_slot: u8 = 0;
 
@@ -4985,6 +5245,12 @@ fn generate_seeded_case(rng: &mut Rng, max_steps: usize) -> (InitConfig, Vec<Ste
             ResultKind::UnstartedError {
                 uuids: res_uuids,
                 fast: init_fast,
+                from_task: false,
+            },
+            ResultKind::UnstartedError {
+                uuids: ResultUuids::None,
+                fast: init_fast,
+                from_task: true,
             },
             ResultKind::EmptyTask,
             ResultKind::ClearDone { is_error: false },
@@ -5116,6 +5382,34 @@ fn withdraw_steer_ignores_deferred_non_message_commands() {
 }
 
 #[test]
+fn protocol_fast_mode_write_mid_turn_is_rejected_by_model() {
+    for in_flight in [
+        InFlightOp::SetFast { target: true },
+        InFlightOp::SetModel {
+            preserve_fast: true,
+        },
+    ] {
+        let mut driver = OrderDriver::new(InitConfig::ready(ModelKind::OpusFast, FastSpec::Off));
+        driver.in_flight_op = Some(in_flight);
+        let err = driver
+            .handle_settings_write(
+                Step::AnswerSettings(SettingsReply::Ok),
+                Some(0),
+                None,
+                "req-mid-turn-fast".to_owned(),
+                &json!({"fastMode": true}),
+                true,
+            )
+            .expect_err("protocol fastMode:true mid-Turn must fail model invariant");
+        assert!(
+            err.message.contains("fastMode:true") && err.message.contains("Turn is in progress"),
+            "unexpected violation message for {in_flight:?}: {}",
+            err.message
+        );
+    }
+}
+
+#[test]
 fn self_check_generated_histories_cover_all_key_interleavings() {
     let mut total = Coverage::default();
 
@@ -5189,6 +5483,10 @@ fn self_check_generated_histories_cover_all_key_interleavings() {
     assert!(
         seeded.wakeup_with_unread_steer > 0,
         "seeded generator missed wakeup_with_unread_steer: {seeded:?}"
+    );
+    assert!(
+        seeded.prompt_set_model_option_interrupt_queueing > 0,
+        "seeded generator missed prompt_set_model_option_interrupt_queueing: {seeded:?}"
     );
     assert!(
         seeded.steer_blocked_by_deferred_prompt_barrier > 0
