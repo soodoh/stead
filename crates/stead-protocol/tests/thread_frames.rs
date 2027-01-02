@@ -336,6 +336,69 @@ fn thread_send_carries_the_text_and_thread_interrupt_only_the_thread() {
     assert_golden(RequestBody::ThreadList, json!({ "type": "thread_list" }));
 }
 
+#[test]
+fn thread_send_and_related_constructors_match_full_literals_on_the_wire() {
+    fn assert_same_wire_value<T: Serialize + PartialEq + Debug>(constructed: T, full: T) {
+        assert_eq!(constructed, full);
+        assert_eq!(
+            serde_json::to_value(&constructed).unwrap(),
+            serde_json::to_value(&full).unwrap()
+        );
+    }
+
+    let thread_id = ThreadId::new(THREAD_ID);
+    assert_same_wire_value(
+        RequestBody::thread_send(thread_id.clone(), "Hello"),
+        RequestBody::ThreadSend {
+            thread_id: thread_id.clone(),
+            text: "Hello".to_owned(),
+            follow_up: None,
+            attachments: Vec::new(),
+        },
+    );
+
+    for follow_up in [None, Some(FollowUp::Steer), Some(FollowUp::Queue)] {
+        assert_same_wire_value(
+            RequestBody::thread_send_with_follow_up(thread_id.clone(), "Hello", follow_up),
+            RequestBody::ThreadSend {
+                thread_id: thread_id.clone(),
+                text: "Hello".to_owned(),
+                follow_up,
+                attachments: Vec::new(),
+            },
+        );
+    }
+
+    assert_same_wire_value(
+        RequestBody::thread_interrupt_and_send(thread_id.clone(), "Instead"),
+        RequestBody::ThreadInterruptAndSend {
+            thread_id: thread_id.clone(),
+            text: "Instead".to_owned(),
+            attachments: Vec::new(),
+        },
+    );
+
+    for text in [None, Some("Draft".to_owned()), Some(String::new())] {
+        assert_same_wire_value(
+            RequestBody::thread_set_draft(thread_id.clone(), text.clone()),
+            RequestBody::ThreadSetDraft {
+                thread_id: thread_id.clone(),
+                text,
+                attachments: None,
+            },
+        );
+    }
+
+    assert_same_wire_value(
+        QueuedMessage::new(ItemId::new(ITEM_ID), "Later"),
+        QueuedMessage {
+            id: ItemId::new(ITEM_ID),
+            text: "Later".to_owned(),
+            attachments: Vec::new(),
+        },
+    );
+}
+
 fn screenshot() -> StoredAttachment {
     StoredAttachment {
         content_ref: ContentRef::new("01KCRT0000BLOB000000000001"),

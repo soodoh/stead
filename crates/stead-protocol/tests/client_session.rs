@@ -72,12 +72,7 @@ fn a_file_that_fits_in_no_frame_is_refused_without_sending_it() {
 }
 
 fn thread_send(text: String) -> RequestBody {
-    RequestBody::ThreadSend {
-        thread_id: ThreadId::new("01KCRT0000THREAD0000000001"),
-        text,
-        follow_up: None,
-        attachments: Vec::new(),
-    }
+    RequestBody::thread_send(ThreadId::new("01KCRT0000THREAD0000000001"), text)
 }
 
 fn frame_len_with_kind_byte(

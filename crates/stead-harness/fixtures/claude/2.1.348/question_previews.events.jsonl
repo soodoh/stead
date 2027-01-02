@@ -22,7 +22,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000036"},"type":"assistant_message_finished","message_id":"msg_0001"}
 {"type":"context_usage","used_tokens":2672}
 {"type":"context_usage","used_tokens":2672,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":2,"cache_read_tokens":0,"cache_write_tokens":2593,"output_tokens":77,"model":"claude-haiku-5-5","cost":{"nanos":362825,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":0,"cache_write_tokens":2593,"output_tokens":77,"model":"claude-haiku-5-5","cost":{"nanos":362825,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"turn_started"}
 {"anchor":{"kind":"claude_uuid","value":"119b1ed2-8eff-5d9f-a2fc-fd9ba6660613"},"type":"user_message","command_id":"cmd-2","content":[{"type":"text","text":"Ask me with your question tool how to print a greeting: Python or Rust, one answer. Give each option a preview: a short code snippet that does it. Then reply with my answer and nothing else."}]}
@@ -35,5 +35,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0003","delta":"Rust"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000112"},"type":"assistant_message_finished","message_id":"msg_0003"}
 {"type":"context_usage","used_tokens":2994,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":6,"cache_read_tokens":5325,"cache_write_tokens":394,"output_tokens":213,"model":"claude-haiku-5-5","cost":{"nanos":209600,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":6,"cache_read_tokens":5325,"cache_write_tokens":394,"output_tokens":213,"model":"claude-haiku-5-5","cost":{"nanos":209600,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

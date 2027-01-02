@@ -11,7 +11,7 @@ source: crates/stead-cli/tests/shell.rs
 "   󰷉 Draft · local · stead       │┃   ▾ Settings errors                      1  "
 "                                 │┃     ◆ steady.toml is broken          local  "
 " π Cut the first release a… 󰐃 2h │┃                                             "
-"   ◆ Needs you · local · … #57 ◆ │┃                                             "
+"   ◆ Need… · local · stead #57 ◆ │┃                                             "
 "                                 │┃                                             "
 "  Fix the build              5m │┃                                             "
 "   ● Working · local · stead     │┃                                             "

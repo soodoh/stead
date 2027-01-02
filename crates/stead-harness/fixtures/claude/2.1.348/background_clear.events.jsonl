@@ -14,7 +14,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000033"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":2675}
 {"type":"context_usage","used_tokens":2675,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":4226,"cache_write_tokens":876,"output_tokens":103,"model":"claude-haiku-5-5","cost":{"nanos":203660,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":4226,"cache_write_tokens":876,"output_tokens":103,"model":"claude-haiku-5-5","cost":{"nanos":203660,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"context_usage","used_tokens":0,"window_tokens":1000000}
 {"type":"todo_updated","items":[]}
@@ -25,6 +25,6 @@
 {"type":"assistant_text_delta","message_id":"msg_0003","delta":"ok"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000054"},"type":"assistant_message_finished","message_id":"msg_0003"}
 {"type":"context_usage","used_tokens":2527,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1794,"cache_write_tokens":727,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":111015,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":2,"cache_read_tokens":1794,"cache_write_tokens":727,"output_tokens":4,"model":"claude-haiku-5-5","cost":{"nanos":111015,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"background_work_changed","report":{"type":"reported","entries":[]}}

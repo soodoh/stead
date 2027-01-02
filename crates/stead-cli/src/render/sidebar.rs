@@ -24,6 +24,7 @@ const DRAFT: &str = "\u{f0dc9}";
 
 /// The button that closes the sidebar where it is a sheet, with no header to have it.
 const BUTTON: &str = " ≡";
+const SEP: &str = " · ";
 
 /// A line of the sidebar, and what a click on it is on.
 type Shown = (Line<'static>, Option<Hit>);
@@ -290,11 +291,16 @@ impl Painter<'_> {
         self.select(&Entry::Archived, spread(left, right, self.width))
     }
 
-    fn project_chip(&self, thread: &ThreadRecord) -> Option<String> {
+    fn project_chip_name(&self, thread: &ThreadRecord) -> Option<String> {
         (self.view.project == Some(&ProjectKey::All))
             .then(|| self.view.index.project_id(thread))
             .flatten()
-            .map(|project| format!(" · {}", one_line(&self.view.index.project_name(project))))
+            .map(|project| one_line(&self.view.index.project_name(project)))
+    }
+
+    fn project_chip(&self, thread: &ThreadRecord) -> Option<String> {
+        self.project_chip_name(thread)
+            .map(|name| format!("{SEP}{name}"))
     }
 
     /// An archived Thread. It is quiet unless it has a Draft.
@@ -350,16 +356,30 @@ impl Painter<'_> {
         } else {
             status(self.view.activity(id, thread))
         };
-        let mut left = vec![
-            self.mark(&entry),
-            "  ".into(),
-            Span::styled(format!("{sign} {word}"), color),
-        ];
-        left.push(format!(" · {}", self.view.environment).dim());
-        if let Some(chip) = self.project_chip(thread) {
-            left.push(chip.dim());
+        let mut left = vec![self.mark(&entry), "  ".into()];
+        let badges = self.badges(id);
+        let (word, env, project) = if let Some(project) = self.project_chip_name(thread) {
+            let env = one_line(&self.view.environment.to_string());
+            let prefix_width: usize = left.iter().map(Span::width).sum();
+            let badges_width: usize = badges.iter().map(Span::width).sum();
+            let overhead = prefix_width + badges_width + sign.width() + 1 + SEP.width() * 2;
+            let budget = usize::from(self.width).saturating_sub(overhead);
+            let (word_w, env_w, project_w) =
+                fit_card_widths(word.width(), env.width(), project.width(), budget);
+            (
+                truncate(word, word_w),
+                truncate(&env, env_w),
+                Some(truncate(&project, project_w)),
+            )
+        } else {
+            (word.to_owned(), self.view.environment.to_string(), None)
+        };
+        left.push(Span::styled(format!("{sign} {word}"), color));
+        left.push(format!("{SEP}{env}").dim());
+        if let Some(project) = project {
+            left.push(format!("{SEP}{project}").dim());
         }
-        let second = spread(left, self.badges(id), self.width);
+        let second = spread(left, badges, self.width);
         let lines = vec![first, second];
         lines
             .into_iter()
@@ -420,6 +440,30 @@ fn window(blocks: &[Block], anchor: usize, height: usize) -> std::ops::Range<usi
         .rev()
         .find(|last| lines(first..*last) <= height);
     first..last.unwrap_or(anchor + 1)
+}
+
+/// Fits status, Environment, and Project display widths within `budget`, shrinking the widest
+/// first. On ties, trims Environment, then status, then Project.
+fn fit_card_widths(
+    status: usize,
+    env: usize,
+    project: usize,
+    budget: usize,
+) -> (usize, usize, usize) {
+    // Clamp up front so huge names don't spin the loop past `budget`.
+    let mut status = status.min(budget);
+    let mut env = env.min(budget);
+    let mut project = project.min(budget);
+    while status + env + project > budget {
+        if env >= status && env >= project {
+            env -= 1;
+        } else if status >= project {
+            status -= 1;
+        } else {
+            project -= 1;
+        }
+    }
+    (status, env, project)
 }
 
 /// The color of a pull request's badge.

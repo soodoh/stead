@@ -14,7 +14,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000033"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":2693}
 {"type":"context_usage","used_tokens":2693,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2452,"cache_write_tokens":2688,"output_tokens":102,"model":"claude-haiku-5-5","cost":{"nanos":411920,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2452,"cache_write_tokens":2688,"output_tokens":102,"model":"claude-haiku-5-5","cost":{"nanos":411920,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"turn_started","cause":{"type":"background_work","finished":[{"id":"bi1130fey","kind":"command","description":"short wait","started_at":1798149565060}]}}
@@ -22,5 +22,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0003","delta":"noticed"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000047"},"type":"assistant_message_finished","message_id":"msg_0003"}
 {"type":"context_usage","used_tokens":3075,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2688,"cache_write_tokens":378,"output_tokens":5,"model":"claude-haiku-5-5","cost":{"nanos":77030,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":2688,"cache_write_tokens":378,"output_tokens":5,"model":"claude-haiku-5-5","cost":{"nanos":77030,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

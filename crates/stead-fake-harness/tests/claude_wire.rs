@@ -160,8 +160,15 @@ fn each_change_of_model_has_its_own_report_of_the_options() {
     ];
     let apply =
         changes.map(|settings| json!({"subtype": "apply_flag_settings", "settings": settings}));
-    let get = [(); 4].map(|()| json!({"subtype": "get_settings"}));
-    for request in apply.into_iter().chain(get) {
+    let queries = [
+        json!({"subtype": "get_settings"}),
+        json!({"subtype": "get_settings"}),
+        json!({"subtype": "list_models"}),
+        json!({"subtype": "get_settings"}),
+        json!({"subtype": "list_models"}),
+        json!({"subtype": "get_settings"}),
+    ];
+    for request in apply.into_iter().chain(queries) {
         let request = json!({"type": "control_request", "request_id": "r", "request": request});
         writeln!(stdin, "{request}").unwrap();
     }
@@ -170,16 +177,19 @@ fn each_change_of_model_has_its_own_report_of_the_options() {
     let told = lines.filter_map(|line| {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let is_answer = message.pointer("/response/response/applied").is_some();
+        let is_models = message.pointer("/response/response/models").is_some();
         let is_report = message["type"] == "stead_model_options";
         is_answer
             .then_some("settings")
+            .or(is_models.then_some("models"))
             .or(is_report.then_some("options"))
     });
     let told: Vec<_> = told.collect();
     assert_eq!(
         told,
         [
-            "settings", "settings", "options", "settings", "options", "settings"
+            "settings", "settings", "models", "options", "settings", "models", "options",
+            "settings"
         ]
     );
     assert!(child.wait().unwrap().success());
