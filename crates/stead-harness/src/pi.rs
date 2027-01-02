@@ -1,7 +1,8 @@
 //! The native pi adapter (ADR 0005): `pi --mode rpc`, with the Stead pi extension loaded.
 //!
-//! pi has no approvals and no plan mode, so it always runs at full access. [`PiReader`] reads
-//! pi's sessions.
+//! pi has no approvals and no plan mode, so it always runs at full access. Project-level pi
+//! configuration trust is passed at launch via `--approve` or `--no-approve` when
+//! [`HeadlessLaunchRequest::project_trust`] is set. [`PiReader`] reads pi's sessions.
 //!
 //! # The Stead pi extension
 //!

@@ -97,12 +97,14 @@ pub fn unsent(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result
         .collect()
 }
 
-/// Whether the Thread's messages want a process: there are some, the Thread isn't archived, and
-/// its Worktree doesn't hold them back until it is set up.
+/// Whether the Thread's messages want a process: there are some, the Thread isn't archived,
+/// its Worktree doesn't hold them back until it is set up, and it isn't waiting on a pi
+/// project-trust decision.
 pub fn wants_process(connection: &Connection, thread_id: &ThreadId) -> rusqlite::Result<bool> {
     Ok(!accepted(connection, thread_id)?.is_empty()
         && !threads::is_archived(connection, thread_id)?
-        && !worktrees::holds_back(connection, thread_id)?)
+        && !worktrees::holds_back(connection, thread_id)?
+        && threads::waiting_project_trust(connection, thread_id)?.is_none())
 }
 
 /// Replaces what a command that the Thread's adapter hasn't been given does.

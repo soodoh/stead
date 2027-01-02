@@ -1,13 +1,15 @@
 //! Golden JSON for the Project requests: `project_list`, `project_resolve`, `project_add`,
-//! `project_clone`, `project_rename`, `project_move`, `project_remove` and `project_delete`,
-//! with their responses and errors.
+//! `project_clone`, `project_rename`, `project_move`, `project_remove`, `project_delete`,
+//! `project_trust` and `project_set_trust`, with their responses and errors.
 
 use std::fmt::Debug;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use stead_protocol::project::{PROJECT_RECORD_KIND, Project, ProjectId};
+use stead_protocol::project::{
+    PROJECT_RECORD_KIND, Project, ProjectId, ProjectTrust, ProjectTrustDecision, ProjectTrustSource,
+};
 use stead_protocol::request::{ErrorCode, RequestBody, ResponseBody};
 
 const PROJECT_ID: &str = "01KCRT0000PROJECT000000001";
@@ -111,20 +113,61 @@ fn project_requests_serialize_in_wire_shape() {
     );
     assert_golden(
         RequestBody::ProjectDelete {
-            project_id,
+            project_id: project_id.clone(),
             confirm: true,
         },
         json!({ "type": "project_delete", "project_id": PROJECT_ID, "confirm": true }),
     );
+    assert_golden(
+        RequestBody::ProjectTrust {
+            project_id: project_id.clone(),
+        },
+        json!({ "type": "project_trust", "project_id": PROJECT_ID }),
+    );
+    assert_golden(
+        RequestBody::ProjectSetTrust {
+            project_id: project_id.clone(),
+            decision: Some(ProjectTrustDecision::Trusted),
+        },
+        json!({
+            "type": "project_set_trust",
+            "project_id": PROJECT_ID,
+            "decision": "trusted",
+        }),
+    );
+    assert_golden(
+        RequestBody::ProjectSetTrust {
+            project_id: project_id.clone(),
+            decision: Some(ProjectTrustDecision::Untrusted),
+        },
+        json!({
+            "type": "project_set_trust",
+            "project_id": PROJECT_ID,
+            "decision": "untrusted",
+        }),
+    );
+    assert_golden(
+        RequestBody::ProjectSetTrust {
+            project_id,
+            decision: None,
+        },
+        json!({ "type": "project_set_trust", "project_id": PROJECT_ID }),
+    );
 }
 
 #[test]
-fn only_project_list_and_resolve_are_plain_requests() {
+fn only_project_list_resolve_and_trust_are_plain_requests() {
     let project_id = ProjectId::new(PROJECT_ID);
     assert!(!RequestBody::ProjectList.mutates());
     assert!(
         !RequestBody::ProjectResolve {
             cwd: "/code/stead".to_owned(),
+        }
+        .mutates()
+    );
+    assert!(
+        !RequestBody::ProjectTrust {
+            project_id: project_id.clone(),
         }
         .mutates()
     );
@@ -151,8 +194,12 @@ fn only_project_list_and_resolve_are_plain_requests() {
             force: false,
         },
         RequestBody::ProjectDelete {
-            project_id,
+            project_id: project_id.clone(),
             confirm: true,
+        },
+        RequestBody::ProjectSetTrust {
+            project_id,
+            decision: Some(ProjectTrustDecision::Trusted),
         },
     ] {
         assert!(body.mutates(), "{body:?}");
@@ -235,6 +282,67 @@ fn project_responses_carry_projects_and_deleted_thread_counts() {
     assert_golden(
         ResponseBody::ProjectDeleted { deleted_threads: 3 },
         json!({ "type": "project_deleted", "deleted_threads": 3 }),
+    );
+    let trust_stead = ProjectTrust {
+        project_id: ProjectId::new(PROJECT_ID),
+        decision: Some(ProjectTrustDecision::Trusted),
+        source: Some(ProjectTrustSource::Stead),
+        stored: Some(ProjectTrustDecision::Trusted),
+        pi_trust_file: Some(ProjectTrustDecision::Untrusted),
+    };
+    let trust_stead_golden = json!({
+        "project_id": PROJECT_ID,
+        "decision": "trusted",
+        "source": "stead",
+        "stored": "trusted",
+        "pi_trust_file": "untrusted",
+    });
+    assert_golden(
+        ResponseBody::ProjectTrust {
+            trust: trust_stead.clone(),
+        },
+        json!({ "type": "project_trust", "trust": trust_stead_golden }),
+    );
+    assert_golden(
+        ResponseBody::ProjectTrustSet { trust: trust_stead },
+        json!({ "type": "project_trust_set", "trust": trust_stead_golden }),
+    );
+    let trust_pi = ProjectTrust {
+        project_id: ProjectId::new(PROJECT_ID),
+        decision: Some(ProjectTrustDecision::Untrusted),
+        source: Some(ProjectTrustSource::PiTrustFile),
+        stored: None,
+        pi_trust_file: Some(ProjectTrustDecision::Untrusted),
+    };
+    assert_golden(
+        ResponseBody::ProjectTrust { trust: trust_pi },
+        json!({
+            "type": "project_trust",
+            "trust": {
+                "project_id": PROJECT_ID,
+                "decision": "untrusted",
+                "source": "pi_trust_file",
+                "pi_trust_file": "untrusted",
+            },
+        }),
+    );
+    let trust_undecided = ProjectTrust {
+        project_id: ProjectId::new(PROJECT_ID),
+        decision: None,
+        source: None,
+        stored: None,
+        pi_trust_file: None,
+    };
+    assert_golden(
+        ResponseBody::ProjectTrust {
+            trust: trust_undecided,
+        },
+        json!({
+            "type": "project_trust",
+            "trust": {
+                "project_id": PROJECT_ID,
+            },
+        }),
     );
 }
 

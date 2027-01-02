@@ -7,7 +7,9 @@ use std::process::{Command, Output};
 use common::{FakeSteady, Scratch};
 use serde_json::{Value, json};
 use stead_cli::build;
-use stead_protocol::project::{Project, ProjectId};
+use stead_protocol::project::{
+    Project, ProjectId, ProjectTrust, ProjectTrustDecision, ProjectTrustSource,
+};
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
 
 struct World {
@@ -232,5 +234,136 @@ fn list_add_clone_rename_move_remove_and_delete() {
             project_id: ProjectId::new("p2"),
             confirm: true,
         }
+    );
+}
+
+#[test]
+fn trust_shows_sets_and_clears_project_trust() {
+    let world = World::new("project-trust-cli");
+
+    world.steady.respond_with(|body, _| match body {
+        RequestBody::ProjectTrust { project_id } => {
+            let trust = match project_id.as_str() {
+                "p-undecided" => ProjectTrust {
+                    project_id: project_id.clone(),
+                    decision: None,
+                    source: None,
+                    stored: None,
+                    pi_trust_file: None,
+                },
+                "p-pi" => ProjectTrust {
+                    project_id: project_id.clone(),
+                    decision: Some(ProjectTrustDecision::Untrusted),
+                    source: Some(ProjectTrustSource::PiTrustFile),
+                    stored: None,
+                    pi_trust_file: Some(ProjectTrustDecision::Untrusted),
+                },
+                _ => ProjectTrust {
+                    project_id: project_id.clone(),
+                    decision: Some(ProjectTrustDecision::Trusted),
+                    source: Some(ProjectTrustSource::Stead),
+                    stored: Some(ProjectTrustDecision::Trusted),
+                    pi_trust_file: Some(ProjectTrustDecision::Untrusted),
+                },
+            };
+            Some(Outcome::Result(ResponseBody::ProjectTrust { trust }))
+        }
+        RequestBody::ProjectSetTrust {
+            project_id,
+            decision,
+        } => {
+            let (effective, source) = match decision {
+                Some(d) => (Some(*d), Some(ProjectTrustSource::Stead)),
+                None => (None, None),
+            };
+            Some(Outcome::Result(ResponseBody::ProjectTrustSet {
+                trust: ProjectTrust {
+                    project_id: project_id.clone(),
+                    decision: effective,
+                    source,
+                    stored: *decision,
+                    pi_trust_file: None,
+                },
+            }))
+        }
+        _ => None,
+    });
+
+    // Show undecided, pi trust.json, and Stead override.
+    let out = world.stead(&["project", "trust", "--project", "p-undecided"]);
+    assert_exit(&out, 0);
+    assert_eq!(stdout(&out), "undecided\n");
+
+    let out = world.stead(&["project", "trust", "--project", "p-pi"]);
+    assert_exit(&out, 0);
+    assert_eq!(stdout(&out), "untrusted (pi trust.json)\n");
+
+    let out = world.stead(&["project", "trust", "--project", "p-pi", "--quiet"]);
+    assert_exit(&out, 0);
+    assert_eq!(stdout(&out), "untrusted\n");
+
+    let out = world
+        .command(&["project", "trust", "--json"])
+        .env("STEAD_PROJECT", "p-stead")
+        .output()
+        .unwrap();
+    assert_exit(&out, 0);
+    assert_eq!(
+        json_of(&out),
+        json!({
+            "project_id": "p-stead",
+            "decision": "trusted",
+            "source": "stead",
+            "stored": "trusted",
+            "pi_trust_file": "untrusted",
+        })
+    );
+
+    // Set trusted, untrusted (via alias), and clear (via alias).
+    let out = world
+        .command(&["project", "trust", "trusted"])
+        .env("STEAD_PROJECT", "p1")
+        .output()
+        .unwrap();
+    assert_exit(&out, 0);
+    assert_eq!(stdout(&out), "trusted (stead)\n");
+
+    let out = world
+        .command(&["project", "trust", "no", "--quiet"])
+        .env("STEAD_PROJECT", "p1")
+        .output()
+        .unwrap();
+    assert_exit(&out, 0);
+    assert_eq!(stdout(&out), "untrusted\n");
+
+    let out = world
+        .command(&["project", "trust", "reset", "--json"])
+        .env("STEAD_PROJECT", "p1")
+        .output()
+        .unwrap();
+    assert_exit(&out, 0);
+    assert_eq!(json_of(&out), json!({ "project_id": "p1" }));
+
+    let set_bodies: Vec<RequestBody> = world
+        .bodies()
+        .into_iter()
+        .filter(|body| matches!(body, RequestBody::ProjectSetTrust { .. }))
+        .collect();
+    assert_eq!(
+        set_bodies,
+        vec![
+            RequestBody::ProjectSetTrust {
+                project_id: ProjectId::new("p1"),
+                decision: Some(ProjectTrustDecision::Trusted),
+            },
+            RequestBody::ProjectSetTrust {
+                project_id: ProjectId::new("p1"),
+                decision: Some(ProjectTrustDecision::Untrusted),
+            },
+            RequestBody::ProjectSetTrust {
+                project_id: ProjectId::new("p1"),
+                decision: None,
+            },
+        ]
     );
 }

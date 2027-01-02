@@ -664,10 +664,6 @@ struct OrderDriver {
     held_for_rewind: Vec<QueuedCmd>,
     staged_rewind: bool,
     rewind_cancelled_for_held: bool,
-    /// Known defect: a new session that cancels a staged Rewind, with no command held for it,
-    /// doesn't flush the deferred commands, so a `Steer` or `Interrupt` can stay deferred until
-    /// the Turn ends. Remove this once that is fixed.
-    deferred_stranded: bool,
     exit_requested: bool,
     exit_requests_seen: usize,
 
@@ -755,7 +751,6 @@ impl OrderDriver {
             held_for_rewind: Vec::new(),
             staged_rewind: false,
             rewind_cancelled_for_held: false,
-            deferred_stranded: false,
             exit_requested: false,
             exit_requests_seen: 0,
             msgs: BTreeMap::new(),
@@ -1948,8 +1943,6 @@ impl OrderDriver {
             self.staged_rewind = false;
             if !self.held_for_rewind.is_empty() {
                 self.rewind_cancelled_for_held = true;
-            } else if !self.deferred.is_empty() {
-                self.deferred_stranded = true;
             }
         }
 
@@ -3423,8 +3416,6 @@ impl OrderDriver {
             ));
         }
 
-        self.deferred_stranded &= self.turn_in_progress();
-
         // 2. Interrupt liveness and Steer barrier invariant:
         //    Whenever a Turn is in progress, startup is done, no settings op is in flight, and
         //    no rewind exit is requested, NO `Interrupt` or `Steer` may sit ahead of the first
@@ -3434,7 +3425,6 @@ impl OrderDriver {
             && (self.in_flight_op.is_none() || self.held_request.is_some())
             && !self.exit_requested
             && !self.needs_rewind_restart()
-            && !self.deferred_stranded
         {
             for cmd in &self.deferred {
                 if cmd.kind.is_barrier() {
@@ -5406,6 +5396,49 @@ fn seeded_restart_equivalence_matches_uninterrupted() {
         let (cfg, steps) = generate_seeded_case(&mut rng, len);
         play_with_restart_equivalence(cfg, &steps);
     }
+}
+
+#[test]
+fn session_switch_that_cancels_a_rewind_sends_the_deferred_steer() {
+    use Step::*;
+    play_with_restart_equivalence(
+        InitConfig {
+            model: ModelKind::OpusFast,
+            fast: FastSpec::On,
+            ultracode: false,
+            start_ready: false,
+        },
+        &[
+            FreshSession(0),
+            SetUltracode(true),
+            Steer(3),
+            AnswerStartupSettings,
+            AnswerStartupInit,
+            Rewind,
+        ],
+    );
+}
+
+#[test]
+fn model_change_deferred_by_a_cancelled_rewind_keeps_the_new_sessions_fast_mode() {
+    use Step::*;
+    play_with_restart_equivalence(
+        InitConfig::ready(ModelKind::OpusFast, FastSpec::Off),
+        &[
+            FreshSession(0),
+            SetUltracode(true),
+            SetModel(ModelKind::FableFast),
+            Rewind,
+            AnswerSettings(SettingsReply::Ok),
+            AnswerSettings(SettingsReply::Ok),
+            ConversationReset(0),
+            Init {
+                uuids: InitUuids::Empty,
+                fast: InitFast::Set(FastSpec::On),
+                new_session: true,
+            },
+        ],
+    );
 }
 
 #[test]
