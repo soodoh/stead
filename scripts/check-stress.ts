@@ -5,6 +5,10 @@
 // The base is $STRESS_BASE when set (for a PR, CI passes the first parent of the merge commit
 // it checks out), otherwise the merge base with origin/main. With no base to compare against,
 // all of them are stress-run, as with $STRESS_ALL set. $STRESS_COUNT is the number of iterations.
+//
+// With --check-hubs, it runs no tests. It checks instead that each tests/common/mod.rs with
+// submodules holds nothing but their declarations and re-exports, which is what lets an edit to one
+// submodule narrow to the binaries that use it.
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path/posix";
 import { isAtOrUnder, parseOsPaths } from "./check-os-paths.ts";
@@ -13,6 +17,7 @@ import { runWithSurvivorCheck } from "./with-macos-tmpdir.ts";
 const DEFAULT_ITERATIONS = 20;
 const TEST_SOURCES = ":(glob)crates/*/tests/**/*.rs";
 const SRC_SOURCES = ":(glob)crates/*/src/**/*.rs";
+const HUB_SOURCES = ":(glob)crates/*/tests/common/mod.rs";
 // The scope job in ci.yml looks for the same attributes.
 const TEST_ATTRIBUTE = /^[ \t]*#\[(?:tokio::)?test(?=[\](])/m;
 
@@ -1219,6 +1224,52 @@ export function selectTestBinaries(
 	return binaries.filter((b) => isAffected(b.root));
 }
 
+// What a hub may hold, besides comments and attributes: `mod name;` and a `use` that is `pub` and
+// has no glob.
+const HUB_ITEM =
+	/(?:pub(?:\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\s*;|pub(?:\([^)]*\))?\s+use\s[^;*]*;/y;
+const ATTRIBUTE_START = /#!?\s*\[/y;
+
+/** Where the attribute starting at `from` ends, or `null` if none starts there. */
+function attributeEnd(code: string, from: number): number | null {
+	ATTRIBUTE_START.lastIndex = from;
+	if (!ATTRIBUTE_START.test(code)) return null;
+	let end = ATTRIBUTE_START.lastIndex;
+	for (let depth = 1; depth > 0 && end < code.length; end++) {
+		if (code[end] === "[") depth++;
+		else if (code[end] === "]") depth--;
+	}
+	return end;
+}
+
+/**
+ * The first line of `source`, a `tests/common/mod.rs`, that a hub may not hold, or `null` if there
+ * is none. A file that declares no submodules is not a hub, and may hold anything.
+ */
+export function hubViolation(
+	source: string,
+): { line: number; text: string } | null {
+	const code = stripRustComments(source).withoutStrings;
+	if (code.search(MOD_DECL) === -1) return null;
+	let at = 0;
+	while (at < code.length) {
+		HUB_ITEM.lastIndex = at;
+		if (/\s/.test(code.charAt(at))) {
+			at++;
+		} else if (HUB_ITEM.test(code)) {
+			at = HUB_ITEM.lastIndex;
+		} else {
+			const end = attributeEnd(code, at);
+			if (end === null) {
+				const line = code.slice(0, at).split("\n").length;
+				return { line, text: source.split("\n")[line - 1]?.trim() ?? "" };
+			}
+			at = end;
+		}
+	}
+	return null;
+}
+
 /**
  * The module path of every file that a target compiles, found by following the `mod` declarations
  * from its root, whose own path is empty.
@@ -1612,4 +1663,35 @@ async function main(): Promise<void> {
 	);
 }
 
-if (import.meta.main) await main();
+/** Fails unless every hub in the working tree is pure. */
+function checkHubs(): void {
+	process.chdir(join(import.meta.dir, ".."));
+	const hubs = captureLines(
+		"git",
+		"ls-files",
+		"--cached",
+		"--others",
+		"--exclude-standard",
+		"--",
+		HUB_SOURCES,
+	).filter((file) => existsSync(file));
+	const errors = hubs.flatMap((file) => {
+		const violation = hubViolation(readFileSync(file, "utf8"));
+		return violation ? [`${file}:${violation.line}: ${violation.text}`] : [];
+	});
+	for (const error of errors) {
+		console.error(`check-hubs: ${error}`);
+	}
+	if (errors.length > 0) {
+		console.error(
+			"check-hubs: a tests/common/mod.rs with submodules holds only attributes, `mod name;` and non-glob `pub use` re-exports. Move the item into a submodule (`pub mod <name>;`) and call it as `common::<name>::<item>`, so that check:stress narrows to the test binaries that use it. A new `pub use` line would make it run every binary that imports the hub.",
+		);
+		process.exit(1);
+	}
+	console.log("check-hubs: every tests/common/mod.rs hub is pure");
+}
+
+if (import.meta.main) {
+	if (process.argv.includes("--check-hubs")) checkHubs();
+	else await main();
+}
