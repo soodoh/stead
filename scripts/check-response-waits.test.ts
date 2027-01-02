@@ -56,6 +56,14 @@ test("a bare predicate that a wait can be given by name is reported", () => {
 	).toEqual([reported(1), reported(5)]);
 });
 
+test("a bare matches! after || is reported, as a view response satisfies that wait too", () => {
+	expect(
+		check(
+			"driver.wait_for(|e| is_index(e) || matches!(e, ClientEvent::Response { .. }));",
+		),
+	).toEqual([reported(1)]);
+});
+
 test("a wait that matches a specific outcome is accepted", () => {
 	expect(
 		check(

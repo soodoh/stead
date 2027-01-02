@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
-// `stead`'s TUI sends `view_activity` and `view_close` requests by itself, so a test that waits for
-// any `ClientEvent::Response` can get the answer to one of those, and assert too early now and then.
-// This fails on a closure or function in crates/stead-cli/tests whose whole body is
-// `matches!(event, ClientEvent::Response { .. })`. A wait that does mean any response says why in a
+// `stead`'s TUI sends requests by itself, such as `view_activity` and `directory_suggest`, so a test
+// that waits for any `ClientEvent::Response` can get the answer to one of those, and assert too early
+// now and then. This fails on a closure or function in crates/stead-cli/tests whose whole body is
+// `matches!(event, ClientEvent::Response { .. })`, and on one where that `matches!` follows `||`,
+// which such an answer satisfies too. A wait that does mean any response says why in a
 // `// bare-response-wait: <reason>` comment above it or at the end of its line.
 // Usage: bun scripts/check-response-waits.ts [repo-root]
 import { readFileSync } from "node:fs";
@@ -57,7 +58,7 @@ export const checkResponseWaits = ({
 			)
 			.map((match) => {
 				const line = code.slice(0, match.index).split("\n").length;
-				return `${file}:${line}: a bare ClientEvent::Response wait can get the answer to a view_activity or view_close request that the TUI sends by itself; use driver.wait_for_response(), or say why any response will do in a "// bare-response-wait: <reason>" comment`;
+				return `${file}:${line}: a bare ClientEvent::Response wait can get the answer to a request that the TUI sends by itself, such as view_activity; use driver.wait_for_response(), or say why any response will do in a "// bare-response-wait: <reason>" comment`;
 			});
 	});
 };
