@@ -8,10 +8,10 @@ use stead_protocol::Timestamp;
 use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
 use stead_protocol::project::ProjectId;
 use stead_protocol::thread::{
-    THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, Thread, ThreadOptions, ThreadParent, ThreadState,
-    UsageLimitResume,
+    ContextUsage, THREAD_QUEUE_RECORD_KIND, THREAD_RECORD_KIND, Thread, ThreadOptions,
+    ThreadParent, ThreadState, UsageLimitResume,
 };
-use stead_protocol::thread_log::{StoredAttachment, ThreadId};
+use stead_protocol::thread_log::{ItemId, StoredAttachment, ThreadId};
 
 /// Where a Thread's current title came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +150,8 @@ pub struct ThreadMetadata {
     pub pending_step_archive: bool,
     /// A profile switch waiting for the Thread's Background work to finish, if any.
     pub pending_profile_switch: Option<ThreadOptions>,
+    /// How full the context window of its own agent is, if its log says.
+    pub context_usage: Option<ContextUsage>,
 }
 
 /// Selects the columns that [`decode`] reads.
@@ -248,7 +250,7 @@ pub fn metadata(
             "SELECT id, project_id, cwd, title, state, profile, model, effort, access_level,
                  plan_mode, parent, model_options, owner_activity_at, resets_at,
                  pinned, archived_at, draft, read_seq, pr_close_cancelled_at, pending_step_archive,
-                 draft_attachments, pending_profile_switch
+                 draft_attachments, pending_profile_switch, context_usage
              FROM threads WHERE id = ?1",
         )?
         .query_row([thread_id.as_str()], |row| {
@@ -265,9 +267,52 @@ pub fn metadata(
                 pending_step_archive: row.get(19)?,
                 draft_attachments: json::get(row, 20)?,
                 pending_profile_switch: json::get_optional(row, 21)?,
+                context_usage: json::get_optional(row, 22)?,
             })
         })
         .optional()
+}
+
+/// How full the context window of a Thread's own agent is, if its log says.
+/// [`thread_log::append`](super::thread_log::append) keeps it up to date.
+pub fn context_usage(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<ContextUsage>> {
+    connection
+        .prepare_cached("SELECT context_usage FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| json::get_optional(row, 0))
+        .optional()
+        .map(Option::flatten)
+}
+
+/// Whether the item `item_id` of a Thread's log is the one that says its [`context_usage`].
+pub(super) fn has_context_usage_from(
+    connection: &Connection,
+    thread_id: &ThreadId,
+    item_id: &ItemId,
+) -> rusqlite::Result<bool> {
+    connection
+        .prepare_cached("SELECT 1 FROM threads WHERE id = ?1 AND context_usage_item = ?2")?
+        .exists([thread_id.as_str(), item_id.as_str()])
+}
+
+/// Sets a Thread's [`context_usage`], and the item of its log that says so.
+pub(super) fn set_context_usage(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    latest: Option<(&ItemId, ContextUsage)>,
+) -> rusqlite::Result<()> {
+    let (item_id, usage) = latest.unzip();
+    tx.prepare_cached(
+        "UPDATE threads SET context_usage_item = ?2, context_usage = ?3 WHERE id = ?1",
+    )?
+    .execute(params![
+        thread_id.as_str(),
+        item_id.map(ItemId::as_str),
+        json::encode_optional(usage.as_ref())?,
+    ])?;
+    Ok(())
 }
 
 /// The ids of every active, unpinned Thread, oldest first.

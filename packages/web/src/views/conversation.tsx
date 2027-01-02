@@ -1,4 +1,4 @@
-import type { Cursor, Item, ThreadParent } from "@stead/client";
+import type { Cursor, ThreadParent } from "@stead/client";
 import {
 	memo,
 	useCallback,
@@ -8,10 +8,7 @@ import {
 	useState,
 	useSyncExternalStore,
 } from "react";
-import {
-	type ContextUsage,
-	ThreadHeader,
-} from "../components/thread-header.tsx";
+import { ThreadHeader } from "../components/thread-header.tsx";
 import { isShownItem, ThreadItem } from "../components/thread-items.tsx";
 import { Button } from "../components/ui/button.tsx";
 import { gitStatus, projectName, threadSummary } from "../records.ts";
@@ -140,22 +137,6 @@ function useReadWatermark(
 	}, [unreadAfter, store, environmentId, threadId]);
 }
 
-/** The latest size of the Thread's own context window, not a Subagent's. */
-function contextUsage(items: readonly Item[]): ContextUsage | undefined {
-	const item = items.findLast(
-		(candidate) =>
-			candidate.type === "context_usage" &&
-			candidate.scope == null &&
-			candidate.rewound_by == null,
-	);
-	return item?.type === "context_usage"
-		? {
-				usedTokens: item.used_tokens,
-				windowTokens: item.window_tokens ?? undefined,
-			}
-		: undefined;
-}
-
 export interface ConversationViewProps {
 	readonly environmentId: string;
 	readonly threadId: string;
@@ -182,10 +163,6 @@ export const ConversationView = memo(function ConversationView({
 
 	const items = log?.items;
 	const shown = useMemo(() => items?.filter(isShownItem), [items]);
-	const context = useMemo(
-		() => (items === undefined ? undefined : contextUsage(items)),
-		[items],
-	);
 	const { scroller, onScroll, showsHead } = useLogScroll({
 		items,
 		targetId: itemId,
@@ -234,7 +211,7 @@ export const ConversationView = memo(function ConversationView({
 				branch={git?.branch ?? undefined}
 				pullRequest={git?.pull_request ?? undefined}
 				runOrigin={runOrigin}
-				context={context}
+				context={thread?.context}
 				onBack={onBack}
 			/>
 			<div

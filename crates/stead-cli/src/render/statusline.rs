@@ -15,7 +15,6 @@ use ratatui::widgets::Paragraph;
 use stead_protocol::Timestamp;
 use stead_protocol::quota::{QuotaRecord, QuotaSource, QuotaWindow};
 use stead_protocol::thread::{AccessLevel, ModelOption, ModelOptionValue};
-use stead_protocol::thread_log::ItemKind;
 use unicode_width::UnicodeWidthStr;
 
 use super::composer::CHIP;
@@ -675,7 +674,6 @@ pub(crate) fn owned_from_view<'a>(view: &'a ViewState<'a>) -> Option<OwnedStatus
         .profile_billing_account(&record.profile)
         .and_then(|account| view.index.quota_for_account(account))
         .or_else(|| view.index.quota_for_profile(&record.profile));
-    let (context_used, context_window) = latest_context_usage(view);
     let git = view.index.git_status(id).map(statusline_git);
     let environment = view.environment.to_string();
     let dir = dir_label(&record.cwd);
@@ -694,8 +692,8 @@ pub(crate) fn owned_from_view<'a>(view: &'a ViewState<'a>) -> Option<OwnedStatus
             access_level: record.access_level,
             plan_mode: record.plan_mode,
             quota,
-            context_used,
-            context_window,
+            context_used: record.context_usage.map(|usage| usage.used_tokens),
+            context_window: record.context_usage.and_then(|usage| usage.window_tokens),
             git,
             environment: "",
             workspace: "",
@@ -713,23 +711,6 @@ fn statusline_git(record: &GitStatusRecord) -> StatuslineGit<'_> {
         ahead: record.ahead,
         behind: record.behind,
     }
-}
-
-fn latest_context_usage(view: &ViewState<'_>) -> (Option<u64>, Option<u64>) {
-    view.items
-        .as_slice()
-        .iter()
-        .rev()
-        .find_map(|item| match item.kind {
-            ItemKind::ContextUsage {
-                used_tokens,
-                window_tokens,
-            } if item.scope.is_none() && item.rewound_by.is_none() => {
-                Some((Some(used_tokens), window_tokens))
-            }
-            _ => None,
-        })
-        .unwrap_or((None, None))
 }
 
 fn workspace_label(view: &ViewState<'_>, record: &crate::app::ThreadRecord) -> String {
