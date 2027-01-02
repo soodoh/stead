@@ -1483,6 +1483,7 @@ impl App {
     /// `new_thread.zoxide` turns them off.
     fn sync_directory_suggest(&mut self, query: &str) -> Vec<Effect> {
         if !self.loaded.config.new_thread.zoxide {
+            self.command_palette.directories.clear();
             return Vec::new();
         }
         let query = query.trim();

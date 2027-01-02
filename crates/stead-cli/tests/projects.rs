@@ -2238,3 +2238,25 @@ fn new_thread_zoxide_false_sends_no_directory_suggest() {
     assert_open(&driver, "Stead / New thread");
     assert_eq!(suggestion_requests(&steady), []);
 }
+
+#[test]
+fn turning_zoxide_off_drops_the_rows_the_open_picker_has() {
+    let steady = a_picker_steady();
+    steady.respond_with(|body, _| match body {
+        RequestBody::DirectorySuggest { .. } => {
+            Some(Outcome::Result(ResponseBody::DirectorySuggestions {
+                directories: vec!["/code/dotfiles".to_owned()],
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open_in_all_projects(&steady);
+    driver.key(alt('n'));
+    driver.wait_for(suggests("/code/dotfiles"));
+
+    driver.save_config("[new_thread]\nzoxide = false\n");
+    press(&mut driver, "dot");
+
+    let picker = new_thread_picker_text(&driver);
+    assert!(!picker.contains("Add dotfiles"), "{picker}");
+}
