@@ -47,6 +47,12 @@ pub(crate) enum Hit {
     Tip,
     /// A choice of what to rewind, by its place in the popup.
     Rewind(usize),
+    /// The line or the count of what runs, which opens its list.
+    RunningWork,
+    /// An entry of that list, by its place.
+    Work(usize),
+    /// A choice about the Background work that something would stop, by its place.
+    WorkChoice(usize),
     /// A choice in the Close Thread dialog (`Archive` or `Delete`).
     CloseThread(CloseAction),
     /// The remove-unused-Worktree checkbox in the Delete Thread confirmation dialog.
@@ -600,6 +606,9 @@ impl App {
             Hit::Help => self.toggle_help(),
             Hit::Tip => self.tip = None,
             Hit::Rewind(at) => return self.choose_rewind(at),
+            Hit::RunningWork => self.open_running_work(),
+            Hit::Work(at) => return self.choose_work(at),
+            Hit::WorkChoice(at) => return self.choose_work_answer(at),
             Hit::CloseThread(action) => return self.confirm_close_thread(action),
             Hit::DeleteWorktreeToggle => self.toggle_delete_worktree(),
             Hit::NewThreadChip(chip) => return self.activate_new_thread_chip(chip),

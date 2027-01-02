@@ -26,17 +26,16 @@ source: crates/stead-cli/tests/conversation.rs
  ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
  ⠋ Review the diff  Waiting for Review the tests
-   ⠋ Review the tests  Waiting for Run the tests
 ── Database · 1 of 2 ──────────────────────────────────────────────────────────────────────────────────── C-g dismiss ──
 │ Which databases? (pick 1–2)
 │ › 1 ☑ SQLite
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                                                                                      C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  ›
 ~~~ next page ~~~
- ╰─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 
  ⠋ Review the diff  Waiting for Review the tests
    ⠋ Review the tests  Waiting for Run the tests
@@ -68,5 +67,6 @@ source: crates/stead-cli/tests/conversation.rs
 │   2 ☐ Postgres
 │   In memory
 │   sqlite::memory:
+ ● 3 agents running                                                                                      C-Space g lists
 ━━ Choices only · 1-2 toggle · Enter next ━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  ›

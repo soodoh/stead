@@ -7,19 +7,19 @@
 use std::collections::{HashSet, VecDeque};
 
 use stead_protocol::request::{ErrorCode, Outcome, RequestBody, ResponseBody, RewindMode};
-use stead_protocol::thread::{BackgroundWorkKind, BackgroundWorkReport};
+use stead_protocol::thread::BackgroundWork;
 use stead_protocol::thread_log::{
     Attachment, Item, ItemId, ItemKind, StoredAttachment, ThreadId, TurnOutcome,
 };
 
 use super::conversation::BlockItems;
 use super::index::Activity;
+use super::running_work::{reported, subagents_in_turn};
 use super::subagent_view::RELAY;
 use super::{App, Effect, Entry, Focus, Popup};
 use crate::composer::Composer;
 use crate::config::{ProjectKey, View};
 use crate::keymap::{Action, Context};
-use crate::render::folding::is_done;
 use crate::text::{counted, one_line};
 
 /// Choice inside the Close Thread dialog (`Archive` is preselected).
@@ -58,10 +58,10 @@ impl CloseAction {
 pub(crate) struct CloseWarnings {
     pub(crate) turn_running: bool,
     pub(crate) waiting_on_user: bool,
+    /// The Background work that stops with it.
+    pub(crate) background_work: Vec<BackgroundWork>,
+    /// The Subagents of its Turn, which aren't in that.
     pub(crate) subagents: usize,
-    pub(crate) background_shells: usize,
-    pub(crate) background_monitors: usize,
-    pub(crate) background_work_items: usize,
     pub(crate) terminal_programs: usize,
 }
 
@@ -70,15 +70,13 @@ impl CloseWarnings {
     pub(crate) fn is_empty(&self) -> bool {
         !self.turn_running
             && !self.waiting_on_user
+            && self.background_work.is_empty()
             && self.subagents == 0
-            && self.background_shells == 0
-            && self.background_monitors == 0
-            && self.background_work_items == 0
             && self.terminal_programs == 0
     }
 
-    /// Human-readable warning lines shown in the close/archive/delete dialogs.
-    pub(crate) fn lines(&self) -> Vec<String> {
+    /// What the dialogs say before the Background work, each on a line.
+    pub(crate) fn before_work(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if self.turn_running {
             lines.push("A Turn is running.".to_owned());
@@ -86,18 +84,19 @@ impl CloseWarnings {
         if self.waiting_on_user {
             lines.push("A request is waiting for your answer.".to_owned());
         }
-        for (count, noun) in [
-            (self.subagents, "Subagent"),
-            (self.background_shells, "background shell"),
-            (self.background_monitors, "background monitor"),
-            (self.background_work_items, "Background work item"),
-            (self.terminal_programs, "Terminal program"),
-        ] {
-            if count > 0 {
-                lines.push(running_warning(count, noun));
-            }
-        }
         lines
+    }
+
+    /// What they say after it.
+    pub(crate) fn after_work(&self) -> Vec<String> {
+        let running = [
+            (self.subagents, "Subagent"),
+            (self.terminal_programs, "Terminal program"),
+        ];
+        let running = running.into_iter().filter(|(count, _)| *count > 0);
+        running
+            .map(|(count, noun)| running_warning(count, noun))
+            .collect()
     }
 }
 
@@ -535,45 +534,15 @@ impl App {
         let Some(record) = self.index.thread(id) else {
             return CloseWarnings::default();
         };
-        let (reported_subagents, background_shells, background_monitors, background_work_items) =
-            match &record.background_work {
-                BackgroundWorkReport::Reported { entries } => {
-                    entries
-                        .iter()
-                        .fold(
-                            (0, 0, 0, 0),
-                            |(sub, shells, monitors, other), entry| match entry.kind {
-                                BackgroundWorkKind::Subagent => (sub + 1, shells, monitors, other),
-                                BackgroundWorkKind::Command => (sub, shells + 1, monitors, other),
-                                BackgroundWorkKind::Monitor => (sub, shells, monitors + 1, other),
-                                _ => (sub, shells, monitors, other + 1),
-                            },
-                        )
-                }
-                BackgroundWorkReport::NotReported => (0, 0, 0, 0),
-            };
         let turn_running = self.view().activity(id, record) == Activity::Working;
         let waiting_on_user = record.state == Activity::WaitingOnUser;
-        let log_subagents = self
-            .thread
-            .as_ref()
-            .filter(|thread| thread.id == *id)
-            .map_or(0, |open| {
-                open.items
-                    .as_slice()
-                    .iter()
-                    .filter(|item| {
-                        matches!(item.kind, ItemKind::SubagentStarted { .. }) && !is_done(item)
-                    })
-                    .count()
-            });
+        let open = self.thread.as_ref().filter(|thread| thread.id == *id);
+        let items = open.map_or(&[][..], |open| open.items.as_slice());
         CloseWarnings {
             turn_running,
             waiting_on_user,
-            subagents: reported_subagents.max(log_subagents),
-            background_shells,
-            background_monitors,
-            background_work_items,
+            background_work: reported(record).to_vec(),
+            subagents: subagents_in_turn(record, items),
             terminal_programs: self.index.running_terminals_of(id),
         }
     }

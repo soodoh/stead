@@ -32,11 +32,10 @@ source: crates/stead-cli/tests/folding.rs
  ✓ Edit crates/stead-daemon/src/archive.rs +1
  ✓ $ cargo test archive
 
-   The test passes now.
+ ● 2 agents running                                                                                      C-Space g lists
 ━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  ›
 ~~~ next page ~~~
-                                                                        ╭──────────────────────────────────────────────╮
                                                                         │ The archive test fails now and then. Fix it. │
                                                                         ╰──────────────────────────────────────────────╯
 
@@ -68,5 +67,6 @@ source: crates/stead-cli/tests/folding.rs
  ⠋ $ cargo clippy
 
  ⠋ Working · 9m 00s
+ ● 2 agents running                                                                                      C-Space g lists
 ━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  ›

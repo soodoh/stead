@@ -984,14 +984,15 @@ fn close_thread_dialog_warns_and_delete_always_confirms_with_worktree_prompt() {
     driver.save_config("confirm_destructive = false\n");
 
     // A-x on the conversation Pane opens the close dialog with Archive preselected over Delete
-    // and warns about Turn, Subagent, background shell, and Terminal program.
+    // and warns about the Turn, the Background work and the Terminal program.
     driver.key(alt('x'));
     assert_shows(&driver, "Close the Thread?");
     assert_shows(&driver, "› Archive");
     assert_shows(&driver, "  Delete");
     assert_shows(&driver, "A Turn is running.");
-    assert_shows(&driver, "1 Subagent is running.");
-    assert_shows(&driver, "1 background shell is running.");
+    assert_shows(&driver, "Background work that will stop:");
+    assert_shows(&driver, "Command   cargo watch");
+    assert_shows(&driver, "Subagent  research");
     assert_shows(&driver, "1 Terminal program is running.");
     assert_shows(&driver, "Working");
     assert_app_snapshots!(driver, "close_thread_dialog");
@@ -1589,10 +1590,10 @@ fn alt_x_in_sidebar_targets_selected_thread_and_background_work_warns() {
     driver.key(alt('x'));
     assert_shows(&driver, "Close the Thread?");
     assert_shows(&driver, "Background watcher");
-    assert_shows(&driver, "1 background monitor is running.");
-    assert_shows(&driver, "1 Background work item is running.");
+    assert_shows(&driver, "Background work that will stop:");
+    assert_shows(&driver, "Monitor   ci watch");
+    assert_shows(&driver, "Other     sync");
     assert_hides(&driver, "background task");
-    assert_hides(&driver, "background shell");
     driver.key(KeyCode::Enter);
     steady.wait_for_request(|body| {
         *body

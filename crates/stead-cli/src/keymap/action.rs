@@ -64,6 +64,7 @@ actions! {
     ToggleSidebar "toggle_sidebar" "Show or hide the sidebar",
     ThreadOptions "thread_options" "Thread options",
     PickFile "pick_file" "Pick a file to edit",
+    ShowRunningWork "show_running_work" "List what runs, to stop it",
     Help "help" "Show the keys",
     SendPrefix "send_prefix" "Send the prefix key itself",
     Quit "quit" "Quit; Steady keeps running",

@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::statusline::{badge_spans, harness_badge};
 use super::{ACCENT, age, draw_vertical, horizontal, spread};
+use crate::app::idle_running;
 use crate::app::{
     Activity, Entry, Focus, Hit, PAGES, PullRequestState, Row, Sidebar, ThreadRecord, ViewState,
 };
@@ -351,11 +352,13 @@ impl Painter<'_> {
         left.push(title.bold());
         let first = spread(left, right, self.width);
 
+        let activity = self.view.activity(id, thread);
         let (sign, word, color) = if self.view.is_draft(id, thread) {
             (DRAFT, "Draft", Color::Yellow)
         } else {
-            status(self.view.activity(id, thread))
+            status(activity)
         };
+        let word = state_of(word, idle_running(activity, thread));
         let mut left = vec![self.mark(&entry), "  ".into()];
         let badges = self.badges(id);
         let (word, env, project) = if let Some(project) = self.project_chip_name(thread) {
@@ -367,12 +370,12 @@ impl Painter<'_> {
             let (word_w, env_w, project_w) =
                 fit_card_widths(word.width(), env.width(), project.width(), budget);
             (
-                truncate(word, word_w),
+                truncate(&word, word_w),
                 truncate(&env, env_w),
                 Some(truncate(&project, project_w)),
             )
         } else {
-            (word.to_owned(), self.view.environment.to_string(), None)
+            (word, self.view.environment.to_string(), None)
         };
         left.push(Span::styled(format!("{sign} {word}"), color));
         left.push(format!("{SEP}{env}").dim());
@@ -409,6 +412,14 @@ impl Painter<'_> {
 
     fn age(&self, thread: &ThreadRecord) -> Span<'static> {
         format!(" {} ", age(thread.updated_at, self.view.now)).dim()
+    }
+}
+
+/// A Thread's state, with how much runs for it while it is idle.
+pub(super) fn state_of(word: &str, running: Option<String>) -> String {
+    match running {
+        Some(running) => format!("{word} · {running}"),
+        None => word.to_owned(),
     }
 }
 

@@ -17,12 +17,13 @@ use stead_protocol::thread_log::{
 };
 
 use super::folding::{
-    Block, BlockId, BlockKind, Folds, Layout, Level, between, created, has_failed, is_done,
-    running_turn, thought_end, unread_messages,
+    Block, BlockId, BlockKind, Folds, Layout, Level, between, created, has_failed, has_other_cause,
+    is_done, running_turn, thought_end, unread_messages,
 };
 use super::highlight::Colors;
 use super::item_text::item_text;
 use super::rows::{LINK, Row, cut, divider, gutter_of, marked, matches_in, notice, plain};
+use super::stead;
 use super::subagents::{Subagent, peek_at};
 use super::tool_calls::{Call, Detail, summary_of, tool_call};
 use super::{GUTTER, attachment, cards, gutter, markdown, match_style};
@@ -525,7 +526,9 @@ pub(crate) fn moving(view: &ViewState<'_>, size: Size) -> Option<Moving> {
                 let lingers = view.folds.lingering.contains_key(&item.id);
                 (false, live && lingers && !view.folds.is_held(&item.id))
             }
-            BlockKind::Calls { .. } | BlockKind::Worked { .. } => (false, false),
+            BlockKind::Calls { .. } | BlockKind::Worked { .. } | BlockKind::SteadMessage { .. } => {
+                (false, false)
+            }
         };
         if is_behind {
             return Some(Moving::Text);
@@ -927,6 +930,16 @@ impl<'a> Conversation<'a> {
                     text_width,
                 )
             }
+            BlockKind::SteadMessage { open } => {
+                let ItemKind::UserMessage { text, sender, .. } = &item.kind else {
+                    return Vec::new();
+                };
+                let open = *open || found;
+                stead::message(sender.as_ref(), text, open, text_width)
+                    .into_iter()
+                    .map(|row| row.after(gutter("")))
+                    .collect()
+            }
             BlockKind::Subagent { boxed, peek, .. } => {
                 let ended = self.view.folds.ended.get(&item.id).copied();
                 let now = self.view.now;
@@ -1007,6 +1020,8 @@ impl<'a> Conversation<'a> {
             ),
             BlockKind::Subagent { boxed, .. } => !boxed,
             BlockKind::Worked { open, .. } => open.is_some(),
+            // It stands apart, as a message does.
+            BlockKind::SteadMessage { .. } => false,
             BlockKind::Thought { .. } | BlockKind::Calls { .. } | BlockKind::Call { .. } => true,
         }
     }
@@ -1018,6 +1033,10 @@ impl<'a> Conversation<'a> {
         let in_gutter = |mark: Span<'static>, rows| marked(gutter_of(mark), rows);
         let dim = Style::new().dim();
         match &item.kind {
+            // One with a block of its own says what started the Turn instead of a message.
+            ItemKind::TurnStarted { cause } if has_other_cause(item) => {
+                in_gutter("↻".dim(), stead::turn_cause(cause, text_width))
+            }
             // The statusline has the place for the context window, and the others have blocks of
             // their own.
             ItemKind::TurnStarted { .. }

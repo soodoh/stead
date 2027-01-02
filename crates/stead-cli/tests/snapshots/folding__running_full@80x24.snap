@@ -16,10 +16,11 @@ source: crates/stead-cli/tests/folding.rs
                                 ╰──────────────────────────────────────────────╯
 
    Thought for 7s ⌄
-     The archive path removes the directory before the holder has gone.
+ ● 2 agents running                                              C-Space g lists
 ━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  ›
 ~~~ next page ~~~
+     The archive path removes the directory before the holder has gone.
      The holder then writes its spool, which makes the directory again.
      So I should wait for the holder to exit.
      Let me read how it says that it has.
@@ -34,12 +35,10 @@ source: crates/stead-cli/tests/folding.rs
      Waiting for the exit event is better than a sleep.
  ✓ Edit crates/stead-daemon/src/archive.rs +1
  ✓ $ cargo test archive
-
-   The test passes now.
+ ● 2 agents running                                              C-Space g lists
 ━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  ›
 ~~~ next page ~~~
-   Thought for 3s ⌄
      Waiting for the exit event is better than a sleep.
  ✓ Edit crates/stead-daemon/src/archive.rs +1
  ✓ $ cargo test archive
@@ -55,5 +54,6 @@ source: crates/stead-cli/tests/folding.rs
  ⠋ $ cargo clippy
 
  ⠋ Working · 9m 00s
+ ● 2 agents running                                              C-Space g lists
 ━━ ⚠ full access ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
  ›
