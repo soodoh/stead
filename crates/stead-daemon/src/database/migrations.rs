@@ -1131,6 +1131,18 @@ pub const MIGRATIONS: &[&str] = &[
         submitted_at INTEGER
     ) STRICT;
 ",
+    "
+    -- pi project trust (#451):
+    -- `projects.pi_trust` stores Stead's per-Project trust decision (1 = trusted, 0 = untrusted,
+    -- NULL = undecided / fall back to pi's `trust.json`).
+    -- `worktrees.holds_fork_pr` marks a Worktree checked out for a fork's PR (#319), which always
+    -- launches pi with `--no-approve` even in a trusted Project.
+    -- `threads.waiting_project_trust` holds the Project id a pi Thread is waiting for a trust
+    -- decision on, so `outbox::wants_process` holds back launching until decided.
+    ALTER TABLE projects ADD COLUMN pi_trust INTEGER;
+    ALTER TABLE worktrees ADD COLUMN holds_fork_pr INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE threads ADD COLUMN waiting_project_trust TEXT;
+",
 ];
 
 /// Runs the `migrations` the database at `path` hasn't had, all in one transaction, after

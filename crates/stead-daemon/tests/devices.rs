@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use common::{Home, PATIENCE, build, next_event, outcome, wait_for};
 use stead_client::{Backoff, Client, ClientConfig, ClientEvent, Ed25519SigningKey, WebSocketRoute};
-use stead_daemon::database::{MIGRATIONS, devices as db_devices};
-use stead_daemon::serve::{Options, RunningSteady};
+use stead_daemon::database::{Database, MIGRATIONS, devices as db_devices};
+use stead_daemon::serve::RunningSteady;
 use stead_daemon::settings::sections::NotificationKind;
 use stead_protocol::codec::{Frame, websocket};
 use stead_protocol::handshake::{
@@ -968,11 +968,18 @@ fn pair_mint_dedupes_in_memory_and_never_stores_plaintext_codes_in_sqlite() {
 fn upgrading_from_schema_32_adds_device_and_pairing_tables() {
     let home = Home::new();
     home.configure(ANY_PORT);
-    let old = home.start(Options {
-        migrations: MIGRATIONS[..32].to_vec(),
-        ..home.options()
-    });
-    drop(old);
+    let paths = home.paths();
+    paths.prepare().unwrap();
+    {
+        let _old = Database::open(
+            &paths.database(),
+            &paths.progress_note(),
+            &MIGRATIONS[..32],
+            home.now(),
+            |_| (),
+        )
+        .unwrap();
+    }
 
     let steady = home.start(home.options());
     let address = web_address(&steady);

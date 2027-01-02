@@ -1,15 +1,18 @@
 //! `stead project …`: the commands on Projects.
 //!
 //! With `--json`, `list` prints an array of Projects and `add`, `clone`, `rename` and `move`
-//! print the Project in its wire shape. `remove` prints `{ project_id, removed }` and `delete`
-//! prints `{ project_id, deleted, deleted_threads }`.
+//! print the Project in its wire shape. `remove` prints `{ project_id, removed }`, `delete`
+//! prints `{ project_id, deleted, deleted_threads }`, and `trust` prints the `ProjectTrust`
+//! record in its wire shape.
 
 use std::io::Write;
 
-use clap::Subcommand;
 use clap::builder::NonEmptyStringValueParser;
+use clap::{Subcommand, ValueEnum};
 use serde_json::json;
-use stead_protocol::project::{Project, ProjectId};
+use stead_protocol::project::{
+    Project, ProjectId, ProjectTrust, ProjectTrustDecision, ProjectTrustSource,
+};
 use stead_protocol::request::{RequestBody, ResponseBody};
 
 use super::link::{Failure, Link, report_outcome, unexpected_response, write_json, write_line};
@@ -33,6 +36,30 @@ pub struct ProjectTarget {
 impl ProjectTarget {
     fn id(&self) -> ProjectId {
         ProjectId::new(self.project.as_str())
+    }
+}
+
+/// What to set a Project's pi project-trust decision to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ProjectTrustArg {
+    /// Trust project-level pi files (`--approve`).
+    #[value(alias = "yes", alias = "allow", alias = "trust")]
+    Trusted,
+    /// Do not trust project-level pi files (`--no-approve`).
+    #[value(alias = "no", alias = "deny")]
+    Untrusted,
+    /// Clear Stead's stored answer so any saved decision in pi's `trust.json` applies again.
+    #[value(alias = "reset", alias = "unset")]
+    Clear,
+}
+
+impl ProjectTrustArg {
+    const fn into_decision(self) -> Option<ProjectTrustDecision> {
+        match self {
+            Self::Trusted => Some(ProjectTrustDecision::Trusted),
+            Self::Untrusted => Some(ProjectTrustDecision::Untrusted),
+            Self::Clear => None,
+        }
     }
 }
 
@@ -97,6 +124,15 @@ pub enum ProjectCommand {
         /// Confirm permanent deletion of the Project and all of its Threads.
         #[arg(long)]
         yes: bool,
+    },
+    /// Show or change a Project's pi project-trust decision.
+    Trust {
+        /// New decision (`trusted`, `untrusted`, or `clear`). Omit to show the current decision.
+        #[arg(value_enum)]
+        decision: Option<ProjectTrustArg>,
+        /// The Project to act on.
+        #[command(flatten)]
+        target: ProjectTarget,
     },
 }
 
@@ -217,6 +253,62 @@ pub(super) fn run(
             )?;
             Ok(ExitStatus::Ok)
         }
+        ProjectCommand::Trust { decision, target } => {
+            let project_id = target.id();
+            let trust = match decision {
+                None => {
+                    let ResponseBody::ProjectTrust { trust } =
+                        link.call(RequestBody::ProjectTrust { project_id }, |_| {})?
+                    else {
+                        return Err(unexpected_response());
+                    };
+                    trust
+                }
+                Some(arg) => {
+                    let body = RequestBody::ProjectSetTrust {
+                        project_id,
+                        decision: arg.into_decision(),
+                    };
+                    let ResponseBody::ProjectTrustSet { trust } = link.call(body, |_| {})? else {
+                        return Err(unexpected_response());
+                    };
+                    trust
+                }
+            };
+            finish_trust(cli, stdout, &trust)
+        }
+    }
+}
+
+fn finish_trust(
+    cli: &Cli,
+    stdout: &mut impl Write,
+    trust: &ProjectTrust,
+) -> Result<ExitStatus, Failure> {
+    if cli.json {
+        write_json(stdout, trust)?;
+    } else if cli.quiet {
+        write_line(stdout, trust_decision_label(trust.decision))?;
+    } else {
+        write_line(stdout, &trust_line(trust))?;
+    }
+    Ok(ExitStatus::Ok)
+}
+
+const fn trust_decision_label(decision: Option<ProjectTrustDecision>) -> &'static str {
+    match decision {
+        Some(ProjectTrustDecision::Trusted) => "trusted",
+        Some(ProjectTrustDecision::Untrusted) => "untrusted",
+        None => "undecided",
+    }
+}
+
+fn trust_line(trust: &ProjectTrust) -> String {
+    let label = trust_decision_label(trust.decision);
+    match (trust.decision, trust.source) {
+        (Some(_), Some(ProjectTrustSource::Stead)) => format!("{label} (stead)"),
+        (Some(_), Some(ProjectTrustSource::PiTrustFile)) => format!("{label} (pi trust.json)"),
+        _ => label.to_owned(),
     }
 }
 

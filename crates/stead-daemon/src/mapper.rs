@@ -1248,6 +1248,18 @@ impl MappingState {
         &mut self.options
     }
 
+    /// Records a Stead-initiated blocking question (such as pi project trust) as open.
+    pub fn open_stead_question(&mut self, request_id: RequestId, item_id: ItemId) {
+        self.open_requests.insert(
+            request_id,
+            OpenRequest {
+                item_id,
+                kind: OpenRequestKind::Question,
+                blocking: true,
+            },
+        );
+    }
+
     /// Records that an open approval or question was resolved by Steady, returning its Thread log
     /// item id if it was open.
     pub fn resolve_request(&mut self, request_id: &RequestId) -> Option<ItemId> {

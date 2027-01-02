@@ -482,6 +482,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "devices_list":
 		case "project_list":
 		case "project_resolve":
+		case "project_trust":
 		case "view_activity":
 		case "view_close":
 		case "usage_report":
@@ -541,6 +542,7 @@ export function isMutatingRequest(body: RequestBody): boolean {
 		case "project_move":
 		case "project_remove":
 		case "project_delete":
+		case "project_set_trust":
 		case "terminal_open":
 		case "terminal_close":
 		case "terminal_restart":

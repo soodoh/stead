@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use stead_harness::catalogue::Protocol;
 use stead_harness::{Capabilities, Capability, Command, CommandBody};
 use stead_protocol::Timestamp;
 use stead_protocol::request::{
@@ -246,6 +247,11 @@ fn apply_changed(
     threads::set_options(tx, &after)?;
     if after.profile != before.profile {
         usage_limits::cancel(tx, thread_id, true, now)?;
+        if profile.harness.protocol != Protocol::Pi
+            && crate::project_trust::cancel_thread(tx, thread_id, now)?
+        {
+            tx.wake_harness(thread_id);
+        }
         switch_profile(tx, before, &profile, session, profiles, now)?;
         after.state = threads::state(tx, thread_id)?.unwrap_or(after.state);
     }
