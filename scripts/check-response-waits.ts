@@ -45,8 +45,9 @@ export const checkResponseWaits = ({
 }: {
 	files: string[];
 	read: (file: string) => string;
-}): string[] =>
-	files.flatMap((file) => {
+}): string[] => {
+	if (files.length === 0) return [`no file matches ${TESTS}`];
+	return files.flatMap((file) => {
 		const source = read(file);
 		const code = stripRustComments(source).withoutStrings;
 		return [...code.matchAll(BARE_WAIT)]
@@ -59,6 +60,7 @@ export const checkResponseWaits = ({
 				return `${file}:${line}: a bare ClientEvent::Response wait can get the answer to a view_activity or view_close request that the TUI sends by itself; use driver.wait_for_response(), or say why any response will do in a "// bare-response-wait: <reason>" comment`;
 			});
 	});
+};
 
 if (import.meta.main) {
 	const root = resolve(process.argv[2] ?? join(import.meta.dir, ".."));

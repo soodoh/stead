@@ -138,3 +138,9 @@ test("a wait that is only in a comment or a string is accepted", () => {
 		),
 	).toEqual([]);
 });
+
+test("finding no test files is reported, so that a move can't switch the check off", () => {
+	expect(checkResponseWaits({ files: [], read: () => "" })).toEqual([
+		expect.stringContaining("no file matches crates/stead-cli/tests/**/*.rs"),
+	]);
+});
