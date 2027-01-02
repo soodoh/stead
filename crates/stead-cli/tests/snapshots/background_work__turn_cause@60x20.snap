@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/background_work.rs
+---
+" ≡  stead / Fix the build                       i   >_   ± "
+"────────────────────────────────────────────────────────────"
+"                         ╭─────────────────────────────────╮"
+"                         │ Run the tests in the background │"
+"                         ╰─────────────────────────────────╯"
+"                                                            "
+"   They are running.                                        "
+"                                                            "
+" ↻ Background command finished: npm test                    "
+"                                                            "
+"   All of them pass.                                        "
+"                                                            "
+"                                                            "
+"                                                            "
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
+" connected · idle                                   C-d quit"
+" stead  ● local  1/1   1 󰍪   Opened stead, the Pro… F1 keys "

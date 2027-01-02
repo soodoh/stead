@@ -12,12 +12,14 @@ use stead_protocol::thread_log::Origin;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use super::sidebar::status;
+use super::running_work;
+use super::sidebar::{state_of, status};
 use super::{ACCENT, gutter, settings, spread};
 use crate::app::{
-    ArchiveConfirm, Choice, CloseAction, CloseThreadDialog, DeleteConfirm, Hit, Mode,
-    PaletteFilter, PickerKind, Popup, REWIND_MODES, Recalled, Rewinding, ViewState,
-    WorkspaceChoice, WorkspaceInputKind, item_kind_label, origin_label, parse_file_query,
+    ArchiveConfirm, Choice, CloseAction, CloseThreadDialog, CloseWarnings, DeleteConfirm, Hit,
+    Mode, PaletteFilter, PickerKind, Popup, REWIND_MODES, Recalled, Rewinding, ViewState,
+    WorkQuestion, WorkspaceChoice, WorkspaceInputKind, idle_running, item_kind_label, origin_label,
+    parse_file_query,
 };
 use crate::config::ProjectKey;
 use crate::copy_mode;
@@ -241,7 +243,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             frame.render_widget(Paragraph::new(lines), inside(outer));
         }
         Popup::ConfirmDelete(confirm) => {
-            let lines = delete_confirm_lines(confirm, area);
+            let (lines, _) = delete_confirm_lines(confirm, area);
             let outer = frame_of(area, lines.len());
             let footer = if confirm.worktree_path.is_some() {
                 "Enter/y deletes · Space Worktree · n/Esc keeps it"
@@ -264,7 +266,32 @@ pub(super) fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>, popup: &Popup, a
             frame.render_widget(Paragraph::new(lines), inside(outer));
         }
         Popup::ThreadOptions(state) => super::thread_options::draw(frame, view, state, area),
+        Popup::RunningWork(list) => running_work::draw(frame, view, list, area),
+        Popup::WorkQuestion(question) => {
+            let lines = work_question_lines(question, area);
+            let outer = frame_of(area, lines.len());
+            let footer = footer(view, "chooses", "cancels");
+            draw_frame(frame, outer, question.title, &footer);
+            frame.render_widget(Paragraph::new(lines), inside(outer));
+        }
     }
+}
+
+/// What the question about the Background work says over `area`, whose last lines are its choices.
+fn work_question_lines(question: &WorkQuestion, area: Rect) -> Vec<Line<'static>> {
+    let room = usize::from(area.width.min(WIDTH)).saturating_sub(2);
+    // The frame, the line above and the choices take theirs.
+    let fits = usize::from(area.height).saturating_sub(question.choices.len() + 4);
+    let mut lines = vec![Line::from(" Background work is running:")];
+    lines.extend(running_work::listed(&question.work, room, fits));
+    for (at, (name, _)) in question.choices.iter().enumerate() {
+        lines.push(if at == question.at {
+            Line::from(vec![gutter("›").fg(ACCENT), name.bold()])
+        } else {
+            Line::from(vec![gutter(""), (*name).into()])
+        });
+    }
+    lines
 }
 
 /// What the popup before a Rewind says over `area`, whose last lines are its choices.
@@ -367,12 +394,30 @@ fn wrapped_styled(text: &str, room: usize, style: Style) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// What the dialogs that close a Thread warn of over `area`, where `others` of their lines aren't
+/// part of it.
+fn warning_lines(warnings: &CloseWarnings, area: Rect, others: usize) -> Vec<Line<'static>> {
+    let room = usize::from(area.width.min(WIDTH)).saturating_sub(4).max(1);
+    let said = |warning: String| wrapped_styled(&warning, room, Style::new().yellow());
+    let mut lines: Vec<_> = warnings.before_work().into_iter().flat_map(said).collect();
+    let after: Vec<_> = warnings.after_work().into_iter().flat_map(said).collect();
+    if !warnings.background_work.is_empty() {
+        lines.extend(said("Background work that will stop:".to_owned()));
+        // The frame takes two lines, and the line above the popup one.
+        let taken = others + lines.len() + after.len() + 3;
+        let fits = usize::from(area.height).saturating_sub(taken);
+        let width = usize::from(area.width.min(WIDTH)).saturating_sub(2);
+        lines.extend(running_work::listed(&warnings.background_work, width, fits));
+    }
+    lines.extend(after);
+    lines
+}
+
 fn close_thread_lines(dialog: &CloseThreadDialog, area: Rect) -> Vec<Line<'static>> {
     let room = usize::from(area.width.min(WIDTH)).saturating_sub(4).max(1);
     let mut lines = wrapped_styled(&dialog.title, room, Style::new().bold());
-    for warning in dialog.warnings.lines() {
-        lines.extend(wrapped_styled(&warning, room, Style::new().yellow()));
-    }
+    let others = lines.len() + CloseAction::ALL.len();
+    lines.extend(warning_lines(&dialog.warnings, area, others));
     for action in CloseAction::ALL {
         let name = action.label();
         let line = if action == dialog.selected {
@@ -388,18 +433,19 @@ fn close_thread_lines(dialog: &CloseThreadDialog, area: Rect) -> Vec<Line<'stati
 fn archive_confirm_lines(confirm: &ArchiveConfirm, area: Rect) -> Vec<Line<'static>> {
     let room = usize::from(area.width.min(WIDTH)).saturating_sub(4).max(1);
     let mut lines = wrapped_styled(&confirm.title, room, Style::new().bold());
-    for warning in confirm.warnings.lines() {
-        lines.extend(wrapped_styled(&warning, room, Style::new().yellow()));
-    }
-    lines.extend(wrapped_styled(
+    let told = wrapped_styled(
         "Archiving stops its Terminals and running work.",
         room,
         Style::new(),
-    ));
+    );
+    let others = lines.len() + told.len();
+    lines.extend(warning_lines(&confirm.warnings, area, others));
+    lines.extend(told);
     lines
 }
 
-fn delete_confirm_lines(confirm: &DeleteConfirm, area: Rect) -> Vec<Line<'static>> {
+/// What the second confirmation of Delete says, and the first line of its checkbox, if it has one.
+fn delete_confirm_lines(confirm: &DeleteConfirm, area: Rect) -> (Vec<Line<'static>>, usize) {
     let room = usize::from(area.width.min(WIDTH)).saturating_sub(4).max(1);
     let mut lines = wrapped_styled(&confirm.title, room, Style::new().bold());
     lines.extend(wrapped_styled(
@@ -407,19 +453,22 @@ fn delete_confirm_lines(confirm: &DeleteConfirm, area: Rect) -> Vec<Line<'static
         room,
         Style::new().red(),
     ));
-    for warning in confirm.warnings.lines() {
-        lines.extend(wrapped_styled(&warning, room, Style::new().yellow()));
-    }
-    if let Some(path) = &confirm.worktree_path {
+    // The checkbox stays below the warnings, where it is clicked.
+    let checkbox = confirm.worktree_path.as_ref().map(|path| {
         let check = if confirm.remove_worktree {
             "[x]"
         } else {
             "[ ]"
         };
         let label = format!("{check} Remove unused Worktree ({})", one_line(path));
-        lines.extend(wrapped_styled(&label, room, Style::new()));
-    }
-    lines
+        wrapped_styled(&label, room, Style::new())
+    });
+    let checkbox = checkbox.unwrap_or_default();
+    let others = lines.len() + checkbox.len();
+    lines.extend(warning_lines(&confirm.warnings, area, others));
+    let first = lines.len();
+    lines.extend(checkbox);
+    (lines, first)
 }
 
 /// Draws a question that is answered with yes or no.
@@ -558,16 +607,12 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
             frame_of(area, archive_confirm_lines(confirm, area).len())
         }
         Popup::ConfirmDelete(confirm) => {
-            let lines = delete_confirm_lines(confirm, area).len();
-            let outer = frame_of(area, lines);
+            let (lines, first) = delete_confirm_lines(confirm, area);
+            let outer = frame_of(area, lines.len());
             if confirm.worktree_path.is_some() {
                 let inner = inside(outer);
-                // The worktree checkbox is the last wrapped block; compute its start row directly.
-                let mut before = confirm.clone();
-                before.worktree_path = None;
-                let first = delete_confirm_lines(&before, area).len();
                 let row = usize::from(at.y.saturating_sub(inner.y));
-                if inner.contains(at) && row >= first && row < lines {
+                if inner.contains(at) && row >= first && row < lines.len() {
                     return Hit::DeleteWorktreeToggle;
                 }
             }
@@ -588,6 +633,24 @@ pub(super) fn hit(view: &ViewState<'_>, popup: &Popup, area: Rect, at: Position)
             let (outer, hit) = super::thread_options::hit(view, state, area, at);
             if let Some(hit) = hit {
                 return Hit::ThreadOption(hit);
+            }
+            outer
+        }
+        Popup::WorkQuestion(question) => {
+            let lines = work_question_lines(question, area).len();
+            let outer = frame_of(area, lines);
+            let choices = inside(outer);
+            let first = lines.saturating_sub(question.choices.len());
+            let row = usize::from(at.y.saturating_sub(choices.y));
+            if choices.contains(at) && row >= first && row < lines {
+                return Hit::WorkChoice(row - first);
+            }
+            outer
+        }
+        Popup::RunningWork(list) => {
+            let (outer, entry) = running_work::hit(view, list, area, at);
+            if let Some(entry) = entry {
+                return Hit::Work(entry);
             }
             outer
         }
@@ -1246,15 +1309,17 @@ fn row(
             let thread = view.index.thread(id);
             let name = thread.map_or("", |thread| thread.name()).to_owned();
             let right = thread.map_or_else(String::new, |thread| {
+                let activity = view.activity(id, thread);
                 let word = if view.is_draft(id, thread) {
                     "Draft"
                 } else {
-                    status(view.activity(id, thread)).1
+                    status(activity).1
                 };
+                let word = state_of(word, idle_running(activity, thread));
                 let project = view.index.project_id(thread);
                 match project.filter(|_| view.project == Some(&ProjectKey::All)) {
                     Some(project) => format!("{word} · {}", view.index.project_name(project)),
-                    None => word.to_owned(),
+                    None => word,
                 }
             });
             (name, right)

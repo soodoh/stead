@@ -14,7 +14,7 @@ source: crates/stead-cli/tests/browsing.rs
 "┃                                                           "
 "┃                                                           "
 "┃                                                           "
-"┃                                                           "
+" ● 1 agent running                           C-Space g lists"
 "── steer ───────────────────────────────────────────────────"
 " ›                                                          "
 "  ·                                                         "

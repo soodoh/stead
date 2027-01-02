@@ -20,7 +20,7 @@ use super::outline::Move;
 use super::pages::{self, route::PageRoute};
 use super::{
     App, ArchiveConfirm, CloseAction, CloseThreadDialog, DeleteConfirm, Effect, Focus, Form,
-    REWIND_MODES, Rewinding, Sidebar, ViewState,
+    REWIND_MODES, Rewinding, Sidebar, ViewState, WorkList, WorkQuestion,
 };
 use crate::config::ProjectKey;
 use crate::connect::EnvironmentName;
@@ -194,6 +194,10 @@ pub(crate) enum Popup {
     ConversationSettings,
     /// What to rewind.
     Rewind(Box<Rewinding>),
+    /// What to do about the Background work that something would stop.
+    WorkQuestion(Box<WorkQuestion>),
+    /// What runs for the open Thread, to open or to stop.
+    RunningWork(WorkList),
     /// Archive (preselected) or Delete close dialog for a Thread.
     CloseThread(CloseThreadDialog),
     /// Plain confirmation before archiving a Thread with running work.
@@ -1015,10 +1019,17 @@ impl App {
                 }
                 _ => {}
             },
-            Some(Popup::Rewind(_)) => match (key.code, typed) {
+            Some(Popup::Rewind(_) | Popup::WorkQuestion(_)) => match (key.code, typed) {
                 (KeyCode::Char('c'), _) if control => self.close_popup(),
                 (_, Some('j')) => self.move_in_popup(1),
                 (_, Some('k')) => self.move_in_popup(-1),
+                _ => {}
+            },
+            Some(Popup::RunningWork(_)) => match (key.code, typed) {
+                (KeyCode::Char('c'), _) if control => self.close_popup(),
+                (_, Some('j')) => self.move_in_popup(1),
+                (_, Some('k')) => self.move_in_popup(-1),
+                (_, Some('x')) => return self.stop_work(),
                 _ => {}
             },
             Some(Popup::ClosePane(_) | Popup::CloseTab(_)) => match (key.code, typed) {
@@ -1207,6 +1218,13 @@ impl App {
                 }
             }
             Some(Popup::ThreadOptions(_)) => self.move_in_thread_options(by),
+            Some(Popup::RunningWork(_)) => self.move_in_work_list(by),
+            Some(Popup::WorkQuestion(_)) => {
+                if let Some(Popup::WorkQuestion(question)) = &mut self.popup {
+                    let last = question.choices.len().saturating_sub(1);
+                    question.at = question.at.saturating_add_signed(by).min(last);
+                }
+            }
             Some(
                 Popup::ClosePane(_)
                 | Popup::RenameTab { .. }
@@ -1247,6 +1265,13 @@ impl App {
         }
         if let Some(Popup::Rewind(_)) = self.popup {
             return self.confirm_rewind();
+        }
+        if let Some(Popup::WorkQuestion(_)) = self.popup {
+            return self.answer_work_question();
+        }
+        if let Some(Popup::RunningWork(_)) = self.popup {
+            self.open_work();
+            return Vec::new();
         }
         if let Some(Popup::ConversationSettings) = self.popup {
             return self.open_over_conversation();
