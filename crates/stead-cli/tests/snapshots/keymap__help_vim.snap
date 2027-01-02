@@ -213,6 +213,7 @@ Esc, Enter              Leave resize mode
 C-o                     Thread options
 Enter                   Send the message
 C-j, S-Enter            New line
+C-v                     Paste an image or text from the clipboard
 Esc                     NORMAL mode
 A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first
@@ -227,6 +228,8 @@ C-c                     Leave INSERT, stop, clear or quit
 C-o                     Thread options
 C-w w                   Focus the next region
 Enter                   Send the message
+C-v                     Paste an image or text from the clipboard
+g x                     Open the attachment under the cursor
 Esc                     Focus the conversation
 A-Enter, C-Enter        Send the other way, queue or steer
 A-Up                    Edit a Pending message, the newest first

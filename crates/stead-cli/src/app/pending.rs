@@ -145,7 +145,7 @@ impl Editing {
     fn is_changed(&self) -> bool {
         self.is_unsaved
             || self.composer.text() != self.began_with
-            || refs(self.composer.attachments()) != refs(&self.original.attachments)
+            || refs(&self.composer.attachments()) != refs(&self.original.attachments)
     }
 }
 
@@ -656,6 +656,9 @@ impl App {
 
     /// Saves the edit, or cancels its message if nothing is left of the text.
     pub(super) fn save_edit(&mut self) -> Vec<Effect> {
+        if self.waits_for_upload() {
+            return Vec::new();
+        }
         let Some(edit) = self.pending_messages.edit.take() else {
             return Vec::new();
         };
@@ -671,6 +674,13 @@ impl App {
     /// Goes on to something else than the edit, whose changes are saved. That doesn't cancel a
     /// message without any text left.
     fn leave_edit(&mut self) -> Vec<Effect> {
+        let edit = self.pending_messages.edit.as_ref();
+        if edit.is_some_and(|edit| edit.composer.uploading().is_some()) {
+            // A file on its way can't be saved with the message, and stays in the Draft.
+            self.put_edit_aside();
+            self.start_composer();
+            return Vec::new();
+        }
         let Some(mut edit) = self.pending_messages.edit.take() else {
             return Vec::new();
         };
@@ -811,9 +821,7 @@ impl App {
         if composer.text().trim().is_empty() {
             return;
         }
-        let mut draft = std::mem::take(&mut self.composer);
-        composer.append(draft.draft());
-        composer.attach(draft.take_attachments());
+        composer.append_from(std::mem::take(&mut self.composer));
         self.composer = composer;
         self.since_typed = Duration::ZERO;
     }

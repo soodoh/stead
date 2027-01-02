@@ -602,9 +602,25 @@ impl App {
             }
             ChipKind::Image => return,
         };
+        let at = range.start;
         self.composer_mut()
             .replace_range_with_chip(range, &Chip::new(item.kind, &raw));
         self.popover.clear_open();
+        if item.kind == ChipKind::File {
+            self.attach_mention(at, &item.name);
+        }
+    }
+
+    /// Attaches the image of an `@` mention that was typed out, whose chip was made at `chip`.
+    pub(super) fn attach_typed(&mut self, chip: Option<Range<usize>>) {
+        let Some(chip) = chip else {
+            return;
+        };
+        let text = self.shown_composer().text().get(chip.clone());
+        if let Some(path) = text.and_then(|it| it.strip_prefix('@')) {
+            let path = path.to_owned();
+            self.attach_mention(chip.start, &path);
+        }
     }
 
     /// Runs a Stead-owned slash command (`/model`, `/clear`, `/fork`) instead of sending it to

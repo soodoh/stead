@@ -1,0 +1,23 @@
+---
+source: crates/stead-cli/tests/attach.rs
+---
+" ≡  stead / Fix the build                       i   >_   ± "
+"╭ Attach file ─────────────────────────────────────────────╮"
+"│›                                                         │"
+"│                                                          │"
+"│› docs/                                            folder │"
+"│  shot.png                                                │"
+"╰ Tab completes · Enter attaches · Esc closes ─────────────╯"
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"                                                            "
+"━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+" ›                                                          "
+"   claude                                                  "
+"  local   checkout                                          "
+" connected · idle                                           "
+" stead  ● local  1/1   1 󰍪                          F1 keys "

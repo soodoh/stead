@@ -13,6 +13,7 @@ use stead_protocol::terminal::TerminalId;
 use stead_protocol::thread::WorkspaceStrategy;
 use stead_protocol::thread_log::{Origin, ThreadId};
 
+use super::attach::{single_path, split_path};
 use super::index::Index;
 use super::new_thread::{PendingProjectOp, WorkspaceChoice, WorkspaceInputKind};
 use super::open_thread::Sought;
@@ -160,6 +161,8 @@ pub(super) fn default_palette_commands() -> Vec<PaletteCommand> {
         })
         .with_keywords("rewind restore checkpoint")
         .with_action(Action::RewindThread),
+        PaletteCommand::new("attach_file", "Attach file…", App::ask_attach_file)
+            .with_keywords("attach upload image pdf"),
     ]
 }
 
@@ -247,6 +250,8 @@ pub(crate) enum PickerKind {
     Profiles,
     /// File picker opened when pressing Enter on a block with multiple openable files.
     OpenableFiles,
+    /// "Attach file…": a path of this machine, with completion.
+    Attach,
 }
 
 /// A row of a picker.
@@ -286,6 +291,8 @@ pub(crate) enum Choice {
     Profile(String),
     /// An openable file at this index in [`App::picked_files`].
     OpenableFile(usize),
+    /// A file or directory at this index in what "Attach file…" lists.
+    PathEntry(usize),
 }
 
 /// Which filter chip of the Command Palette's Thread search is selected or clicked.
@@ -796,8 +803,30 @@ impl ViewState<'_> {
                 .enumerate()
                 .map(|(index, file)| (Choice::OpenableFile(index), file.label.clone()))
                 .collect(),
+            PickerKind::Attach => return self.path_choices(query),
         };
         matching(choices, query)
+    }
+
+    /// What "Attach file…" lists for a typed path: what the directory has that begins with the
+    /// name, which comes first if one is it. Hidden files show once their dot is typed.
+    fn path_choices(&self, typed: &str) -> Vec<Choice> {
+        let Ok(entries) = &self.listing.entries else {
+            return Vec::new();
+        };
+        let (_, name) = split_path(typed);
+        let begun = name.to_lowercase();
+        let mut found: Vec<_> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.name.to_lowercase().starts_with(&begun)
+                    && (begun.starts_with('.') || !entry.name.starts_with('.'))
+            })
+            .collect();
+        found.sort_by_key(|(_, entry)| entry.name != name);
+        let found = found.into_iter();
+        found.map(|(at, _)| Choice::PathEntry(at)).collect()
     }
 
     /// The row that is selected of `choices`: the one the user moved to, or else the first.
@@ -826,7 +855,8 @@ impl App {
             | PickerKind::NewThread
             | PickerKind::Environments
             | PickerKind::Workspaces
-            | PickerKind::Models => None,
+            | PickerKind::Models
+            | PickerKind::Attach => None,
         };
         self.open_popup(Popup::Picker {
             kind,
@@ -953,6 +983,9 @@ impl App {
                     }
                     (KeyCode::PageDown, _) => self.move_in_popup(PAGE as isize),
                     (KeyCode::PageUp, _) => self.move_in_popup(-(PAGE as isize)),
+                    (KeyCode::Tab, _) if *kind == PickerKind::Attach => {
+                        return self.complete_path();
+                    }
                     (KeyCode::Tab, _) if is_search => {
                         self.command_palette.focused_filter = match focused_filter {
                             None => Some(PaletteFilter::ALL[0]),
@@ -1139,7 +1172,16 @@ impl App {
                 }
                 let pasted = one_line(text);
                 let pasted = pasted.trim();
-                if *kind == PickerKind::Commands
+                let path = (*kind == PickerKind::Attach)
+                    .then(|| single_path(pasted))
+                    .flatten();
+                if let Some(path) = path {
+                    // A dropped file takes the place of what is typed.
+                    if path.starts_with(['/', '~']) {
+                        query.clear();
+                    }
+                    query.push_str(&path);
+                } else if *kind == PickerKind::Commands
                     && query.is_empty()
                     && !self.command_palette.is_thread_search(*kind, query)
                     && let Some(rest) = pasted.strip_prefix('@')
@@ -1293,6 +1335,11 @@ impl App {
         };
         let mut choices = self.view().choices(*kind, query);
         let at = ViewState::chosen(&choices, selected.as_ref());
+        // With nothing that matches, the path is tried as it is, which says what is wrong with it.
+        if at >= choices.len() && *kind == PickerKind::Attach {
+            let typed = query.clone();
+            return self.attach_path(&typed);
+        }
         // With nothing that matches, the picker stays for another query.
         if at >= choices.len() {
             return Vec::new();
@@ -1347,6 +1394,10 @@ impl App {
         ) && self.view().is_new_thread_picker_waiting()
         {
             return Vec::new();
+        }
+        // A directory keeps "Attach file…" open.
+        if let Choice::PathEntry(index) = choice {
+            return self.choose_path(index);
         }
         let project_op = match &choice {
             Choice::NewThreadDirectory(path) => Some(PendingProjectOp::Add { path: path.clone() }),
@@ -1406,6 +1457,8 @@ impl App {
                 .map(|target| self.open_file(target))
                 .into_iter()
                 .collect(),
+            // Taken before the popup was closed.
+            Choice::PathEntry(_) => Vec::new(),
         }
     }
 
@@ -1445,6 +1498,10 @@ impl App {
         };
         if *kind == PickerKind::Files {
             return self.sync_file_search(query.clone());
+        }
+        if *kind == PickerKind::Attach {
+            let query = query.clone();
+            return self.sync_listing(&query);
         }
         if *kind == PickerKind::NewThread {
             let query = query.clone();

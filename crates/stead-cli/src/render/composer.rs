@@ -14,7 +14,7 @@ use pulldown_cmark::{Event, Parser, Tag};
 use super::markdown::OPTIONS;
 use super::rows::LINK;
 use super::{ACCENT, GUTTER, border, gutter, horizontal};
-use crate::composer::{ChipKind, Composer, Unit};
+use crate::composer::{ChipKind, Composer, ComposerRows, Unit};
 use crate::config::Chips;
 use crate::keymap::ComposerMode;
 use crate::text::{one_line, truncate, wrap};
@@ -116,6 +116,43 @@ pub fn draw(frame: &mut Frame<'_>, area: Rect, widget: &ComposerWidget<'_>) {
     draw_under(frame, line, text, widget);
 }
 
+/// The first of `rows` that shows in `height` of them.
+fn first_row(rows: &ComposerRows<'_>, height: usize) -> usize {
+    // The cursor is in the middle, unless that would leave rows empty.
+    let last = rows.rows.len().saturating_sub(height);
+    rows.cursor_row.saturating_sub(height / 2).min(last)
+}
+
+/// A prefix that takes columns.
+fn shown_prefix(prefix: Option<(&str, Color)>) -> Option<(&str, Color)> {
+    prefix.filter(|(text, _)| !text.trim().is_empty())
+}
+
+/// The byte of the text whose chip shows at `at`, where the text is drawn in `area`.
+pub(super) fn chip_at(
+    area: Rect,
+    composer: &Composer,
+    chips: &Chips,
+    prefix: Option<(&str, Color)>,
+    at: Position,
+) -> Option<usize> {
+    if !area.contains(at) {
+        return None;
+    }
+    let prefix = shown_prefix(prefix);
+    let shown = composer.rows(text_width_with_prefix(area.width, prefix), chips);
+    let first = first_row(&shown, area.height.into());
+    let row = shown.rows.get(first + usize::from(at.y - area.y))?;
+    let before = usize::from(GUTTER) + prefix_width(prefix, area.width) + row.indent;
+    let column = usize::from(at.x - area.x).checked_sub(before)?;
+    let mut end = 0;
+    let unit = row.units.iter().find(|unit| {
+        end += unit.shown.width();
+        column < end
+    })?;
+    unit.chip.map(|_| unit.at.start)
+}
+
 /// Draws the composer in `area`, and the line above it in `line`, which may be wider.
 pub(super) fn draw_under(
     frame: &mut Frame<'_>,
@@ -124,9 +161,7 @@ pub(super) fn draw_under(
     widget: &ComposerWidget<'_>,
 ) {
     let composer = widget.composer;
-    let prefix = widget
-        .prefix_mode
-        .filter(|(text, _)| !text.trim().is_empty());
+    let prefix = shown_prefix(widget.prefix_mode);
     let prefix_cols = prefix_width(prefix, area.width);
     let prefix_pad = " ".repeat(prefix_cols);
     let prefix_span = |row: usize| -> Option<Span<'static>> {
@@ -181,9 +216,7 @@ pub(super) fn draw_under(
     }
     let shown = composer.rows(width, widget.chips);
     let height = usize::from(area.height);
-    // The cursor is in the middle, unless that would leave rows empty.
-    let last = shown.rows.len().saturating_sub(height);
-    let first = shown.cursor_row.saturating_sub(height / 2).min(last);
+    let first = first_row(&shown, height);
     let below = shown.rows.len().saturating_sub(first + height);
     draw_line(frame, line, widget, first, below);
     if area.is_empty() {

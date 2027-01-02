@@ -52,11 +52,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use stead_protocol::Timestamp;
 use stead_protocol::terminal::{TerminalId, TerminalSize};
+use stead_protocol::thread_log::ContentRef;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
-    CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, Mode, NEEDS_NEWER,
-    ThreadStatus, ViewState, running_note, running_summary,
+    CONVERSATION, CancelStep, ConnectionState, CopySource, FileTarget, Find, Focus, Hit, Mode,
+    NEEDS_NEWER, ThreadStatus, ViewState, running_note, running_summary,
 };
 use crate::config::{IndicatorPosition, View};
 use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
@@ -422,7 +423,7 @@ pub(crate) fn terminals(view: &ViewState<'_>, size: Size) -> Vec<(TerminalId, Te
 pub(crate) fn terminal_at(view: &ViewState<'_>, size: Size, at: Position) -> Option<TerminalId> {
     let is_on_tip = view
         .tip
-        .is_some_and(|tip| popup::tip_area(tip, size).contains(at));
+        .is_some_and(|(_, text)| popup::tip_area(text, size).contains(at));
     if view.popup.is_some() || is_on_tip {
         return None;
     }
@@ -563,7 +564,7 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
     }
     if view
         .tip
-        .is_some_and(|tip| popup::tip_area(tip, size).contains(at))
+        .is_some_and(|(_, text)| popup::tip_area(text, size).contains(at))
     {
         return Some(Hit::Tip);
     }
@@ -615,6 +616,8 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                 Some(Hit::RunningWork)
             } else if areas.statusline.contains(at) {
                 statusline::hit(view, areas.statusline, at).map(Hit::Statusline)
+            } else if let Some(file) = attachment_at(view, areas.composer, at) {
+                Some(Hit::OpenFile(FileTarget::Stored(file)))
             } else if areas.border.contains(at) || areas.composer.contains(at) {
                 Some(Hit::Composer)
             } else if areas.conversation.contains(at) && view.shows_new_thread_chips() {
@@ -644,6 +647,15 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
             part.map(|part| Hit::Page(part, at.y))
         }
     }
+}
+
+/// The attached file whose chip shows at `at`, in the composer whose text is drawn in `area`.
+fn attachment_at(view: &ViewState<'_>, area: Rect, at: Position) -> Option<ContentRef> {
+    let prefix = thread_mode_indicator(view, IndicatorPosition::ComposerPrefix);
+    let prefix = prefix.as_ref().map(|(text, color)| (text.as_str(), *color));
+    let chips = &view.loaded.config.chips;
+    let chip = composer::chip_at(area, view.composer, chips, prefix, at)?;
+    Some(view.composer.file_at(chip)?.content_ref.clone())
 }
 
 /// How far the open sheet scrolls on a screen of this size.
@@ -688,8 +700,8 @@ pub fn draw(frame: &mut Frame<'_>, view: &ViewState<'_>) {
         (None, Some(welcome)) => welcome::draw(frame, view, welcome),
         (None, None) => draw_shell(frame, view),
     }
-    if let Some(tip) = view.tip {
-        popup::draw_tip(frame, tip);
+    if let Some((title, text)) = view.tip {
+        popup::draw_tip(frame, title, text);
     }
     if let Some(open) = view.terminal_popup
         && view.full_screen.is_none()
@@ -814,7 +826,7 @@ fn draw_running(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
 }
 
 /// What the line above the composer says: where what is written in a Subagent View goes, or
-/// that a Pending message is edited, and which files go out with the message.
+/// that a Pending message is edited, and which files go out that no chip stands for.
 fn composer_label(view: &ViewState<'_>) -> Option<String> {
     if let Some(subagent) = view.open_subagent() {
         let label = if subagent.controls.steer {
@@ -834,7 +846,8 @@ fn composer_label(view: &ViewState<'_>) -> Option<String> {
     {
         return Some(label);
     }
-    let files = view.composer.attachments().iter();
+    // A chip shows its file by itself.
+    let files = view.composer.loose_attachments();
     let names: Vec<_> = files.map(|file| one_line(&file.name)).collect();
     let attached = (!names.is_empty()).then(|| format!("attached: {}", names.join(", ")));
     let said: Vec<_> = editing.into_iter().chain(attached).collect();

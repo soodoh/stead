@@ -57,6 +57,7 @@ jobs:
             crates/stead-cli/src/cli/stop.rs
             crates/stead-cli/src/cli/terminal.rs
             crates/stead-cli/src/cli/thread.rs
+            crates/stead-cli/src/clipboard.rs
             crates/stead-cli/src/config/files.rs
             crates/stead-cli/src/connect
             crates/stead-cli/src/connect.rs
@@ -72,6 +73,7 @@ jobs:
             crates/stead-cli/tests/common/scratch.rs
             crates/stead-cli/tests/cli.rs
             crates/stead-cli/tests/clicks.rs
+            crates/stead-cli/tests/clipboard.rs
             crates/stead-cli/tests/config.rs
             crates/stead-cli/tests/config_cli.rs
             crates/stead-cli/tests/config_e2e.rs

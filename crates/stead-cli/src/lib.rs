@@ -31,6 +31,7 @@ pub mod app;
 pub mod build;
 pub mod cli;
 pub mod click_routing;
+pub mod clipboard;
 pub mod composer;
 pub mod config;
 pub mod connect;

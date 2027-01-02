@@ -108,8 +108,9 @@ pub fn probe_local_image(path: &Path) -> LocalImage {
     }
 }
 
-fn sniff_media_type(head: &[u8], path: &Path) -> String {
-    let sniffed = match imagesize::image_type(head) {
+/// What the first bytes of a file say that it is, if it is an image or a PDF.
+pub(crate) fn sniff_content(head: &[u8]) -> Option<&'static str> {
+    match imagesize::image_type(head) {
         Ok(ImageType::Png) => Some("image/png"),
         Ok(ImageType::Jpeg) => Some("image/jpeg"),
         Ok(ImageType::Gif) => Some("image/gif"),
@@ -120,8 +121,11 @@ fn sniff_media_type(head: &[u8], path: &Path) -> String {
         Ok(ImageType::Bmp) if is_bmp(head) => Some("image/bmp"),
         _ if head.starts_with(b"%PDF-") => Some("application/pdf"),
         _ => None,
-    };
-    if let Some(media_type) = sniffed {
+    }
+}
+
+fn sniff_media_type(head: &[u8], path: &Path) -> String {
+    if let Some(media_type) = sniff_content(head) {
         return media_type.to_owned();
     }
     let extension = path
