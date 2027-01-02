@@ -10,7 +10,9 @@ use ratatui::crossterm::event::{
 };
 use ratatui::style::{Color, Modifier};
 use serde_json::{Value, json};
-use stead_cli::app::pages::projects::{ALL_PROJECTS_NAME, PickerRow, ProjectEntry, picker_rows};
+use stead_cli::app::pages::projects::{
+    ALL_PROJECTS_NAME, NewThreadRow, PickerRow, ProjectEntry, new_thread_rows, picker_rows,
+};
 use stead_cli::config::{ClientState, ProjectKey, View};
 use stead_cli::connect::EnvironmentName;
 use stead_client::ClientEvent;
@@ -180,6 +182,95 @@ fn query_ranks_prefix_boundary_substring_slash_titles_and_wide_subsequences() {
     assert_eq!(
         ids(picker_rows(&tight_subseq, "ac")),
         ["tight-ac", "wide-ac", "All Projects"]
+    );
+}
+
+#[test]
+fn new_thread_rows_order_projects_then_unadded_directory_or_clone_source() {
+    let entries = vec![
+        project("stead", "Stead", true, false),
+        project("blog", "blog", false, false),
+        project("slash", "soodoh/stead", false, false),
+    ];
+    let path_of = |id: &str| Some(format!("/work/{id}"));
+
+    // Blank query lists every Project in picker order (active then inactive), never All Projects.
+    assert_eq!(
+        new_thread_rows(&entries, path_of, ""),
+        vec![
+            NewThreadRow::Project(entries[0].clone()),
+            NewThreadRow::Project(entries[1].clone()),
+            NewThreadRow::Project(entries[2].clone()),
+        ]
+    );
+
+    // Fuzzy query ranks Projects without All Projects and adds no clone/directory row.
+    assert_eq!(
+        new_thread_rows(&entries, path_of, "ste"),
+        vec![
+            NewThreadRow::Project(entries[0].clone()),
+            NewThreadRow::Project(entries[2].clone()),
+        ]
+    );
+
+    // `owner/repo` keeps matching Projects first, then appends the clone row.
+    assert_eq!(
+        new_thread_rows(&entries, path_of, "soodoh/stead"),
+        vec![
+            NewThreadRow::Project(entries[2].clone()),
+            NewThreadRow::Clone {
+                source: "soodoh/stead".to_owned(),
+                repo_name: "stead".to_owned(),
+            },
+        ]
+    );
+
+    // Full git URLs and SSH/SCP remotes produce a clone row.
+    for (url, repo_name) in [
+        ("https://github.com/soodoh/demo.git", "demo"),
+        ("git@github.com:soodoh/demo.git", "demo"),
+        ("ssh://git@example.com/team/demo", "demo"),
+    ] {
+        assert_eq!(
+            new_thread_rows(&entries, path_of, url),
+            vec![NewThreadRow::Clone {
+                source: url.to_owned(),
+                repo_name: repo_name.to_owned(),
+            }],
+            "{url}"
+        );
+    }
+
+    // Bare `/` never offers an add-folder row (even when a Project title contains `/`).
+    for bare in ["/", "//"] {
+        assert!(
+            new_thread_rows(&entries, path_of, bare)
+                .into_iter()
+                .all(|row| matches!(row, NewThreadRow::Project(_))),
+            "{bare}"
+        );
+    }
+
+    // Invalid clone sources offer no clone or directory row.
+    for bad in ["foo/bar/baz", "-bad/repo", "https://", "ext::/tmp/r"] {
+        assert_eq!(new_thread_rows(&entries, path_of, bad), vec![], "{bad}");
+    }
+
+    // An absolute path matching an existing Project returns that Project without a duplicate add row.
+    assert_eq!(
+        new_thread_rows(&entries, path_of, "/work/stead/"),
+        vec![NewThreadRow::Project(entries[0].clone())]
+    );
+
+    // An unadded absolute path offers a Directory row with trailing slash normalized.
+    assert_eq!(
+        new_thread_rows(&entries, path_of, "/work/new-repo/"),
+        vec![NewThreadRow::Directory("/work/new-repo".to_owned())]
+    );
+    // Paths containing control characters are rejected.
+    assert_eq!(
+        new_thread_rows(&entries, path_of, "/work/\x1b[31mrepo"),
+        vec![]
     );
 }
 
@@ -1274,5 +1365,682 @@ fn all_projects_card_budgets_status_environment_and_project_at_33_columns() {
     assert_eq!(
         card_line(&driver, "Card needs one"),
         "   ◆ Needs you · producti… #57 ◆ "
+    );
+}
+
+fn new_thread_picker_text(driver: &Driver) -> String {
+    let screen = driver.screen();
+    let mut lines = screen.lines();
+    let mut inside = Vec::new();
+    for line in &mut lines {
+        if line.contains("╭ New thread ") {
+            inside.push(line);
+            break;
+        }
+    }
+    for line in lines {
+        inside.push(line);
+        if line.contains("╰ ") {
+            break;
+        }
+    }
+    assert!(
+        !inside.is_empty(),
+        "new thread picker is not open:\n{screen}"
+    );
+    inside.join("\n")
+}
+
+fn open_in_all_projects(steady: &FakeSteady) -> Driver {
+    let state = ClientState {
+        last_project: Some(ProjectKey::All),
+        ..ClientState::default()
+    };
+    let mut driver = AppDriver::new(SteadTui::on_device("/tmp", state), steady.client());
+    driver.tick();
+    driver.wait_for(is_index);
+    driver.wait_for(is_log);
+    assert_shows(&driver, "All Projects ▾");
+    driver
+}
+
+fn a_project_record(id: &str, path: &str, title: Option<&str>) -> stead_protocol::project::Project {
+    stead_protocol::project::Project {
+        id: stead_protocol::project::ProjectId::new(id),
+        path: path.to_owned(),
+        title: title.map(str::to_owned),
+        found_by_root: false,
+        missing: false,
+        remote_url: None,
+    }
+}
+
+#[test]
+fn alt_n_in_all_projects_opens_new_thread_picker_fuzzy_ranks_and_opens_draft() {
+    let steady = a_picker_steady();
+    answer_create(&steady);
+    let mut driver = open_in_all_projects(&steady);
+
+    driver.key(alt('n'));
+    let picker = new_thread_picker_text(&driver);
+    assert!(!picker.contains("All Projects"));
+    let order = ["blog", "Old-API", "Stead", "Alpha", "Archive-Repo", "zeta"];
+    let mut found: Vec<_> = order
+        .iter()
+        .map(|name| (picker.find(name).expect(name), *name))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(
+        found.into_iter().map(|(_, name)| name).collect::<Vec<_>>(),
+        order
+    );
+    assert_app_snapshots!(driver, "new_thread_picker");
+
+    press(&mut driver, "std");
+    let filtered = new_thread_picker_text(&driver);
+    assert!(filtered.contains("› Stead"), "{filtered}");
+    assert!(!filtered.contains("blog"), "{filtered}");
+
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    driver.wait_for(is_log);
+    assert_open(&driver, "Stead / New thread");
+    assert_shows(&driver, "What should we work on in Stead?");
+    assert_shows(&driver, "env: local");
+    assert_shows(&driver, "workspace: checkout");
+    assert_eq!(
+        asked(&steady),
+        [RequestBody::ThreadCreate {
+            cwd: "/work/stead".to_owned(),
+            title: None,
+            options: None,
+            workspace: None,
+        }]
+    );
+}
+
+#[test]
+fn new_thread_picker_adds_unregistered_repo_before_creating_draft_and_refuses_non_git() {
+    let steady = a_picker_steady();
+    let created = a_project_record("new-repo", "/work/new-repo", Some("New Repo"));
+    steady.append_thread_log(&ThreadId::new("draft-new"), []);
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ProjectAdd { path, .. } if path == "/work/not-git" => {
+            Some(Outcome::Error(RequestError {
+                code: ErrorCode::NotAGitRepository,
+                message: "the directory isn't a git repository; run `git init` there first"
+                    .to_owned(),
+                details: None,
+            }))
+        }
+        RequestBody::ProjectAdd { path, .. } if path == "/work/new-repo" => {
+            Some(Outcome::Result(ResponseBody::ProjectAdded {
+                project: created.clone(),
+            }))
+        }
+        RequestBody::ThreadCreate { cwd, .. } => {
+            let thread = fake_steady::a_thread("draft-new", cwd, None, ThreadState::Idle);
+            Some(Outcome::Result(ResponseBody::ThreadCreated {
+                thread: Box::new(thread),
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open_in_all_projects(&steady);
+
+    // A non-git folder is refused with the `git init` hint and no Project or Draft is created.
+    driver.key(alt('n'));
+    press(&mut driver, "/work/not-git");
+    assert!(new_thread_picker_text(&driver).contains("Add not-git"));
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    let refused = new_thread_picker_text(&driver);
+    assert!(refused.contains("git init"), "{refused}");
+    assert_app_snapshots!(driver, "new_thread_picker_not_git");
+    assert_eq!(
+        asked(&steady),
+        [RequestBody::ProjectAdd {
+            path: "/work/not-git".to_owned(),
+            title: None,
+        }]
+    );
+
+    // Typing clears the error; picking an unadded git repo sends `project_add` before
+    // `thread_create` and opens the Draft with setup chips.
+    driver.key(control('u'));
+    assert!(!new_thread_picker_text(&driver).contains("git init"));
+    press(&mut driver, "/work/new-repo");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ProjectAdded { .. }),
+                ..
+            }
+        )
+    });
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadCreated { .. }),
+                ..
+            }
+        )
+    });
+    driver.wait_for(is_log);
+    assert_open(&driver, "New Repo / New thread");
+    assert_shows(&driver, "What should we work on in New Repo?");
+    assert_shows(&driver, "env: local");
+    assert_shows(&driver, "workspace: checkout");
+    assert_eq!(
+        asked(&steady),
+        [
+            RequestBody::ProjectAdd {
+                path: "/work/not-git".to_owned(),
+                title: None,
+            },
+            RequestBody::ProjectAdd {
+                path: "/work/new-repo".to_owned(),
+                title: None,
+            },
+            RequestBody::ThreadCreate {
+                cwd: "/work/new-repo".to_owned(),
+                title: None,
+                options: None,
+                workspace: None,
+            },
+        ]
+    );
+}
+
+#[test]
+fn new_thread_picker_clones_url_and_owner_repo_with_waiting_state_and_id_matching() {
+    let steady = a_picker_steady();
+    steady.append_thread_log(&ThreadId::new("draft-clone"), []);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<String>();
+    let (clone_tx, clone_rx) = std::sync::mpsc::channel::<()>();
+    let cloned = a_project_record("demo", "/clones/demo", None);
+    let clone_rx = std::sync::Mutex::new(clone_rx);
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ProjectClone { source, .. } if source == "soodoh/fail" => {
+            Some(Outcome::Error(RequestError {
+                code: ErrorCode::CloneFailed,
+                message: "set `project.clone_dir` in steady.toml or provide a destination"
+                    .to_owned(),
+                details: None,
+            }))
+        }
+        RequestBody::ProjectClone { source, .. } if source == "soodoh/demo" => {
+            let _ = started_tx.send(source.clone());
+            let _ = clone_rx.lock().unwrap().recv();
+            Some(Outcome::Result(ResponseBody::ProjectCloned {
+                project: cloned.clone(),
+            }))
+        }
+        RequestBody::ProjectClone { source, .. }
+            if source == "https://github.com/soodoh/late.git" =>
+        {
+            let _ = started_tx.send(source.clone());
+            let _ = clone_rx.lock().unwrap().recv();
+            Some(Outcome::Result(ResponseBody::ProjectCloned {
+                project: a_project_record("late", "/clones/late", Some("Late Repo")),
+            }))
+        }
+        RequestBody::ThreadCreate { cwd, .. } => {
+            let thread = fake_steady::a_thread("draft-clone", cwd, None, ThreadState::Idle);
+            Some(Outcome::Result(ResponseBody::ThreadCreated {
+                thread: Box::new(thread),
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open_in_all_projects(&steady);
+
+    // Unset `project.clone_dir` keeps the picker open with Steady's message naming the setting.
+    driver.key(alt('n'));
+    press(&mut driver, "soodoh/fail");
+    assert!(new_thread_picker_text(&driver).contains("Clone fail"));
+    driver.key(KeyCode::Enter);
+    driver.wait_for(is_response);
+    assert!(new_thread_picker_text(&driver).contains("project.clone_dir"));
+
+    // Start cloning `soodoh/demo`; picker enters a waiting state and ignores extra typing/Enter.
+    driver.key(control('u'));
+    press(&mut driver, "soodoh/demo");
+    assert!(new_thread_picker_text(&driver).contains("Clone demo"));
+    driver.key(KeyCode::Enter);
+    assert_eq!(
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        "soodoh/demo"
+    );
+    let waiting = new_thread_picker_text(&driver);
+    assert!(waiting.contains("Cloning soodoh/demo…"), "{waiting}");
+    assert_app_snapshots!(driver, "new_thread_picker_cloning");
+    press(&mut driver, "ignored");
+    driver.key(KeyCode::Enter);
+    assert!(new_thread_picker_text(&driver).contains("Cloning soodoh/demo…"));
+
+    // Release the clone response; Draft opens in the newly cloned Project with setup chips.
+    clone_tx.send(()).unwrap();
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ProjectCloned { .. }),
+                ..
+            }
+        )
+    });
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadCreated { .. }),
+                ..
+            }
+        )
+    });
+    driver.wait_for(is_log);
+    assert_open(&driver, "demo / New thread");
+    assert_shows(&driver, "What should we work on in demo?");
+    assert_shows(&driver, "env: local");
+    assert_shows(&driver, "workspace: checkout");
+    assert_eq!(
+        asked(&steady),
+        [
+            RequestBody::ProjectClone {
+                source: "soodoh/fail".to_owned(),
+                destination: None,
+                title: None,
+            },
+            RequestBody::ProjectClone {
+                source: "soodoh/demo".to_owned(),
+                destination: None,
+                title: None,
+            },
+            RequestBody::ThreadCreate {
+                cwd: "/clones/demo".to_owned(),
+                title: None,
+                options: None,
+                workspace: None,
+            },
+        ]
+    );
+
+    // Full URL clone dismissed with Esc completes in the background and notifies without stealing
+    // the open View.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "all");
+    driver.key(KeyCode::Enter);
+    driver.key(alt('n'));
+    press(&mut driver, "https://github.com/soodoh/late.git");
+    assert!(new_thread_picker_text(&driver).contains("Clone late"));
+    driver.key(KeyCode::Enter);
+    assert_eq!(
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        "https://github.com/soodoh/late.git"
+    );
+    driver.key(KeyCode::Esc);
+    assert!(!driver.screen().contains("╭ New thread "));
+    clone_tx.send(()).unwrap();
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ProjectCloned { .. }),
+                ..
+            }
+        )
+    });
+    assert!(bottom_bar(&driver).contains("Cloned Project Late Repo"));
+    assert_shows(&driver, "All Projects ▾");
+}
+
+#[test]
+fn new_thread_picker_matches_clone_responses_by_request_id_out_of_order() {
+    use stead_cli::app::{App, AppInput, Effect};
+    use stead_cli::connect::EnvironmentEvent;
+    use stead_client::RequestId;
+    use stead_protocol::environment_index::IndexRecords;
+    use stead_protocol::stream::{Cursor, Epoch};
+
+    let mut app = App::new(
+        "/tmp".to_owned(),
+        ClientState {
+            last_project: Some(ProjectKey::All),
+            ..ClientState::default()
+        },
+    );
+    let env_id = ENVIRONMENT_ID.parse().unwrap();
+    let _ = app.handle(AppInput::Environment(EnvironmentEvent {
+        environment: EnvironmentName::Local,
+        event: ClientEvent::Connected {
+            environment_id: env_id,
+        },
+    }));
+    let sub_id = 1;
+    app.subscribed(&stead_cli::app::Topic::EnvironmentIndex, sub_id);
+    let mut records = IndexRecords::new();
+    records.apply(stead_protocol::environment_index::IndexChange::Upsert {
+        record: stead_protocol::environment_index::IndexRecord {
+            kind: "project".to_owned(),
+            key: "existing".to_owned(),
+            value: json!({ "path": "/work/existing", "title": "Existing" }),
+        },
+    });
+    let _ = app.handle(AppInput::Environment(EnvironmentEvent {
+        environment: EnvironmentName::Local,
+        event: ClientEvent::EnvironmentIndexSnapshot {
+            subscription_id: sub_id,
+            records,
+            cursor: Cursor {
+                epoch: Epoch("01KCRT0000EP0CH00000000001".parse().unwrap()),
+                seq: 1,
+            },
+        },
+    }));
+
+    // Start first clone, press Esc to keep it running in the background.
+    let _ = app.handle(AppInput::Tty(ratatui::crossterm::event::Event::Key(alt(
+        'n',
+    ))));
+    for ch in "soodoh/first".chars() {
+        let _ = app.handle(AppInput::Tty(ratatui::crossterm::event::Event::Key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        )));
+    }
+    let first_effects = app.handle(AppInput::Tty(ratatui::crossterm::event::Event::Key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )));
+    let first_body = first_effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Request(body @ RequestBody::ProjectClone { .. }) => Some(body),
+            _ => None,
+        })
+        .expect("first ProjectClone request");
+    let first_id = RequestId(10);
+    app.requested(first_id, first_body);
+    let _ = app.handle(AppInput::Tty(ratatui::crossterm::event::Event::Key(
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    )));
+
+    // Start second clone and keep the picker open waiting on it.
+    let _ = app.handle(AppInput::Tty(ratatui::crossterm::event::Event::Key(alt(
+        'n',
+    ))));
+    for ch in "soodoh/second".chars() {
+        let _ = app.handle(AppInput::Tty(ratatui::crossterm::event::Event::Key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        )));
+    }
+    let second_effects = app.handle(AppInput::Tty(ratatui::crossterm::event::Event::Key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )));
+    let second_body = second_effects
+        .into_iter()
+        .find_map(|effect| match effect {
+            Effect::Request(body @ RequestBody::ProjectClone { .. }) => Some(body),
+            _ => None,
+        })
+        .expect("second ProjectClone request");
+    let second_id = RequestId(11);
+    app.requested(second_id, second_body);
+
+    // An intervening unrelated response and the first clone completing must not close the picker
+    // or start a Draft in `first`.
+    let other_id = RequestId(12);
+    app.requested(other_id, RequestBody::SettingsText);
+    let other_effects = app.handle(AppInput::Environment(EnvironmentEvent {
+        environment: EnvironmentName::Local,
+        event: ClientEvent::Response {
+            request_id: other_id,
+            outcome: Outcome::Result(ResponseBody::SettingsText {
+                text: String::new(),
+                revision: stead_protocol::settings::SettingsRevision::new("r1"),
+            }),
+        },
+    }));
+    assert!(
+        !other_effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Request(RequestBody::ThreadCreate { .. })))
+    );
+    let first_reply = app.handle(AppInput::Environment(EnvironmentEvent {
+        environment: EnvironmentName::Local,
+        event: ClientEvent::Response {
+            request_id: first_id,
+            outcome: Outcome::Result(ResponseBody::ProjectCloned {
+                project: a_project_record("first", "/clones/first", Some("First")),
+            }),
+        },
+    }));
+    assert!(
+        !first_reply
+            .iter()
+            .any(|effect| matches!(effect, Effect::Request(RequestBody::ThreadCreate { .. })))
+    );
+    // Still waiting on the second clone, so Enter must not start another request.
+    let ignored = app.handle(AppInput::Tty(ratatui::crossterm::event::Event::Key(
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    )));
+    assert!(
+        !ignored
+            .iter()
+            .any(|effect| matches!(effect, Effect::Request(_)))
+    );
+
+    // When the second clone's id answers, the picker closes and opens a Draft in `second`.
+    let second_reply = app.handle(AppInput::Environment(EnvironmentEvent {
+        environment: EnvironmentName::Local,
+        event: ClientEvent::Response {
+            request_id: second_id,
+            outcome: Outcome::Result(ResponseBody::ProjectCloned {
+                project: a_project_record("second", "/clones/second", Some("Second")),
+            }),
+        },
+    }));
+    assert!(second_reply.iter().any(|effect| matches!(
+        effect,
+        Effect::Request(RequestBody::ThreadCreate { cwd, .. }) if cwd == "/clones/second"
+    )));
+}
+
+#[test]
+fn new_thread_picker_failed_create_lands_in_chosen_project_needs_you() {
+    let steady = a_picker_steady();
+    let added = a_project_record("new-repo", "/work/new-repo", Some("New Repo"));
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ProjectAdd { path, .. } if path == "/work/new-repo" => {
+            Some(Outcome::Result(ResponseBody::ProjectAdded {
+                project: added.clone(),
+            }))
+        }
+        RequestBody::ThreadCreate { .. } => Some(Outcome::Error(RequestError {
+            code: ErrorCode::InvalidCwd,
+            message: "directory not found".to_owned(),
+            details: None,
+        })),
+        _ => None,
+    });
+    let mut driver = open_in_all_projects(&steady);
+    assert_open(&driver, "Stead / Newest stead");
+
+    // Picking a `[missing]` Project whose `ThreadCreate` fails lands in that Project's Needs you
+    // instead of restoring the previous Project's Thread under the new Project pill.
+    driver.key(alt('n'));
+    press(&mut driver, "old-api");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Error(_),
+                ..
+            }
+        ) && !common::is_view_response(event)
+    });
+    assert_shows(&driver, "Old-API ▾");
+    assert_open(&driver, "Old-API / Needs you");
+    assert!(bottom_bar(&driver).contains("directory not found"));
+
+    // Same invariant when `ThreadCreate` fails after `project_add` succeeds.
+    prefixed(&mut driver, 's');
+    press(&mut driver, "all");
+    driver.key(KeyCode::Enter);
+    prefixed(&mut driver, 'w');
+    press(&mut driver, "newest stead");
+    driver.key(KeyCode::Enter);
+    assert_open(&driver, "Stead / Newest stead");
+
+    driver.key(alt('n'));
+    press(&mut driver, "/work/new-repo");
+    driver.key(KeyCode::Enter);
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ProjectAdded { .. }),
+                ..
+            }
+        )
+    });
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Error(_),
+                ..
+            }
+        ) && !common::is_view_response(event)
+    });
+    assert_shows(&driver, "New Repo ▾");
+    assert_open(&driver, "New Repo / Needs you");
+    assert!(bottom_bar(&driver).contains("directory not found"));
+}
+
+#[test]
+fn new_thread_picker_waiting_pins_clicked_row_and_ignores_mouse_wheel() {
+    let steady = a_picker_steady();
+    add_project(&steady, "slash-stead", "soodoh/stead", false);
+    steady.append_thread_log(&ThreadId::new("draft-click"), []);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<String>();
+    let (clone_tx, clone_rx) = std::sync::mpsc::channel::<()>();
+    let clone_rx = std::sync::Mutex::new(clone_rx);
+    steady.respond_with(move |body, _| match body {
+        RequestBody::ProjectClone { source, .. } if source == "soodoh/stead" => {
+            let _ = started_tx.send(source.clone());
+            let _ = clone_rx.lock().unwrap().recv();
+            Some(Outcome::Result(ResponseBody::ProjectCloned {
+                project: a_project_record("cloned-stead", "/clones/stead", Some("Cloned Stead")),
+            }))
+        }
+        RequestBody::ThreadCreate { cwd, .. } => {
+            let thread = fake_steady::a_thread("draft-click", cwd, None, ThreadState::Idle);
+            Some(Outcome::Result(ResponseBody::ThreadCreated {
+                thread: Box::new(thread),
+            }))
+        }
+        _ => None,
+    });
+    let mut driver = open_in_all_projects(&steady);
+
+    let assert_clone_row_selected = |driver: &Driver| {
+        let picker = new_thread_picker_text(driver);
+        let rows: Vec<&str> = picker.lines().skip(4).collect();
+        assert!(
+            rows.iter().any(|l| l.contains("│› Clone stead")),
+            "{picker}"
+        );
+        assert!(
+            rows.iter().any(|l| l.contains("│  soodoh/stead")),
+            "{picker}"
+        );
+        assert!(
+            !rows.iter().any(|l| l.contains("│› soodoh/stead")),
+            "{picker}"
+        );
+    };
+
+    driver.key(alt('n'));
+    press(&mut driver, "soodoh/stead");
+    let before = new_thread_picker_text(&driver);
+    let before_rows: Vec<&str> = before.lines().skip(3).collect();
+    assert!(
+        before_rows.iter().any(|l| l.contains("│› soodoh/stead")),
+        "{before}"
+    );
+    assert!(
+        before_rows.iter().any(|l| l.contains("│  Clone stead")),
+        "{before}"
+    );
+
+    // Clicking row 1 (`Clone stead`) pins the highlight onto row 1 while waiting.
+    click_on(&mut driver, "Clone stead");
+    assert_eq!(
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap(),
+        "soodoh/stead"
+    );
+    let waiting = new_thread_picker_text(&driver);
+    assert!(waiting.contains("Cloning soodoh/stead…"), "{waiting}");
+    assert_clone_row_selected(&driver);
+
+    // Scrolling the mouse wheel up/down or clicking row 0 must not move selection or start work.
+    let (column, row) = place_of(&driver, "Clone stead");
+    for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+        driver.mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_clone_row_selected(&driver);
+    }
+    // Click row 0's path to target the Project row rather than the query line.
+    click_on(&mut driver, "/work/slash-stead");
+    assert_clone_row_selected(&driver);
+
+    clone_tx.send(()).unwrap();
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ProjectCloned { .. }),
+                ..
+            }
+        )
+    });
+    driver.wait_for(|event| {
+        matches!(
+            event,
+            ClientEvent::Response {
+                outcome: Outcome::Result(ResponseBody::ThreadCreated { .. }),
+                ..
+            }
+        )
+    });
+    assert_eq!(
+        asked(&steady),
+        [
+            RequestBody::ProjectClone {
+                source: "soodoh/stead".to_owned(),
+                destination: None,
+                title: None,
+            },
+            RequestBody::ThreadCreate {
+                cwd: "/clones/stead".to_owned(),
+                title: None,
+                options: None,
+                workspace: None,
+            },
+        ]
     );
 }

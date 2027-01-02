@@ -14,7 +14,7 @@ use stead_protocol::thread::WorkspaceStrategy;
 use stead_protocol::thread_log::{Origin, ThreadId};
 
 use super::index::Index;
-use super::new_thread::{WorkspaceChoice, WorkspaceInputKind};
+use super::new_thread::{PendingProjectOp, WorkspaceChoice, WorkspaceInputKind};
 use super::open_thread::Sought;
 use super::outline::Move;
 use super::pages::{self, route::PageRoute};
@@ -227,8 +227,8 @@ impl Popup {
 pub(crate) enum PickerKind {
     Threads,
     Projects,
-    /// Project picker fallback when New thread runs in All Projects without #132's hook.
-    NewThreadProjects,
+    /// New thread picker in All Projects: Projects, (zoxide in #276), and clone-by-URL.
+    NewThread,
     /// Connected Environment picker for New thread's env chip.
     Environments,
     /// Workspace strategy picker for New thread's workspace chip.
@@ -255,6 +255,13 @@ pub(crate) enum Choice {
     Project(String),
     /// The Project to create a new Thread Draft in.
     NewThreadProject(String),
+    /// An unadded absolute folder path to pass to `project_add` before creating a Draft.
+    NewThreadDirectory(String),
+    /// A git URL or `owner/repo` shorthand to pass to `project_clone` before creating a Draft.
+    NewThreadClone {
+        source: String,
+        repo_name: String,
+    },
     /// A connected Environment.
     Environment(EnvironmentName),
     /// A workspace strategy choice for New thread.
@@ -727,15 +734,7 @@ impl ViewState<'_> {
                     })
                     .collect();
             }
-            PickerKind::NewThreadProjects => self
-                .index
-                .projects()
-                .into_iter()
-                .map(|id| {
-                    let name = self.index.project_name(&id);
-                    (Choice::NewThreadProject(id), name)
-                })
-                .collect(),
+            PickerKind::NewThread => return self.new_thread_choices(query),
             PickerKind::Environments => {
                 vec![(
                     Choice::Environment(self.environment.clone()),
@@ -818,7 +817,7 @@ impl App {
             | PickerKind::Files
             | PickerKind::Profiles
             | PickerKind::OpenableFiles
-            | PickerKind::NewThreadProjects
+            | PickerKind::NewThread
             | PickerKind::Environments
             | PickerKind::Workspaces
             | PickerKind::Models => None,
@@ -866,6 +865,7 @@ impl App {
 
     pub(super) fn open_popup(&mut self, popup: Popup) {
         self.command_palette.reset();
+        self.detach_new_thread_picker();
         self.picker_environment = None;
         self.popup = Some(popup);
         self.page_state.is_searching = false;
@@ -874,6 +874,7 @@ impl App {
 
     pub(super) fn close_popup(&mut self) {
         self.command_palette.reset();
+        self.detach_new_thread_picker();
         self.picker_environment = None;
         self.picked_files.clear();
         self.popup = None;
@@ -911,6 +912,7 @@ impl App {
             }
             _ => None,
         };
+        let waiting_new_thread = self.view().is_new_thread_picker_waiting();
         match &mut self.popup {
             Some(Popup::Help { .. }) => match (key.code, typed) {
                 (KeyCode::PageDown, _) => self.move_in_popup(PAGE as isize),
@@ -925,6 +927,12 @@ impl App {
                 query,
                 selected,
             }) => {
+                if *kind == PickerKind::NewThread && waiting_new_thread {
+                    if control && key.code == KeyCode::Char('c') {
+                        self.close_popup();
+                    }
+                    return Vec::new();
+                }
                 let is_search = self.command_palette.is_thread_search(*kind, query);
                 let focused_filter = self.command_palette.focused_filter;
                 match (key.code, typed) {
@@ -934,6 +942,7 @@ impl App {
                         *selected = None;
                         self.command_palette.focused_filter = None;
                         self.command_palette.search_mode = false;
+                        self.clear_new_thread_picker_error();
                         return self.sync_palette_query();
                     }
                     (KeyCode::PageDown, _) => self.move_in_popup(PAGE as isize),
@@ -972,6 +981,7 @@ impl App {
                         }
                         *selected = None;
                         self.command_palette.focused_filter = None;
+                        self.clear_new_thread_picker_error();
                         return self.sync_palette_query();
                     }
                     (_, Some('@'))
@@ -987,6 +997,7 @@ impl App {
                         query.push(typed);
                         *selected = None;
                         self.command_palette.focused_filter = None;
+                        self.clear_new_thread_picker_error();
                         return self.sync_palette_query();
                     }
                     _ => {}
@@ -1103,12 +1114,16 @@ impl App {
 
     /// Adds pasted text to a picker's query.
     pub(super) fn paste_in_popup(&mut self, text: &str) -> Vec<Effect> {
+        let waiting_new_thread = self.view().is_new_thread_picker_waiting();
         match &mut self.popup {
             Some(Popup::Picker {
                 kind,
                 query,
                 selected,
             }) => {
+                if *kind == PickerKind::NewThread && waiting_new_thread {
+                    return Vec::new();
+                }
                 let pasted = one_line(text);
                 let pasted = pasted.trim();
                 if *kind == PickerKind::Commands
@@ -1123,6 +1138,7 @@ impl App {
                 }
                 *selected = None;
                 self.command_palette.focused_filter = None;
+                self.clear_new_thread_picker_error();
                 return self.sync_palette_query();
             }
             Some(
@@ -1139,6 +1155,7 @@ impl App {
 
     /// Moves a popup's selection or a form's cursor, or scrolls the help, by this many lines.
     pub(super) fn move_in_popup(&mut self, by: isize) {
+        let waiting_new_thread = self.view().is_new_thread_picker_waiting();
         let moved = |at: usize, last: usize| at.saturating_add_signed(by).min(last);
         match &self.popup {
             Some(Popup::Help { of, scroll }) => {
@@ -1151,6 +1168,9 @@ impl App {
                 query,
                 selected,
             }) => {
+                if *kind == PickerKind::NewThread && waiting_new_thread {
+                    return;
+                }
                 let mut choices = self.view().choices(*kind, query);
                 let at = ViewState::chosen(&choices, selected.as_ref());
                 let to = moved(at, choices.len().saturating_sub(1));
@@ -1292,12 +1312,40 @@ impl App {
             }) => parse_file_query(query).1,
             _ => None,
         };
+        if matches!(
+            choice,
+            Choice::NewThreadProject(_)
+                | Choice::NewThreadDirectory(_)
+                | Choice::NewThreadClone { .. }
+        ) && self.view().is_new_thread_picker_waiting()
+        {
+            return Vec::new();
+        }
+        let project_op = match &choice {
+            Choice::NewThreadDirectory(path) => Some(PendingProjectOp::Add { path: path.clone() }),
+            Choice::NewThreadClone { source, .. } => Some(PendingProjectOp::Clone {
+                source: source.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(op) = project_op {
+            if let Some(Popup::Picker {
+                kind: PickerKind::NewThread,
+                selected,
+                ..
+            }) = &mut self.popup
+            {
+                *selected = Some(choice);
+            }
+            return self.start_project_op(op);
+        }
         self.close_popup();
         match choice {
             Choice::Thread(id) => self.open_thread_anywhere(&id),
             Choice::AllProjects => self.switch_to_all_projects(),
             Choice::Project(id) => self.switch_project(&id),
             Choice::NewThreadProject(id) => self.new_thread_in_project(&id),
+            Choice::NewThreadDirectory(_) | Choice::NewThreadClone { .. } => Vec::new(),
             Choice::Environment(env) => {
                 self.inform(format!("Using Environment {env}"));
                 Vec::new()
