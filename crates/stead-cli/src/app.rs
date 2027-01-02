@@ -138,7 +138,7 @@ pub(crate) use popup::{
 pub(crate) use quit::CancelStep;
 use resize::{BorderDrag, resize_of};
 pub(crate) use running_work::{
-    RunningWork, WorkList, WorkQuestion, idle_running, summary as running_summary,
+    RunningWork, WorkList, WorkQuestion, idle_running, running_count, summary as running_summary,
 };
 pub use settings::SettingsTab;
 pub(crate) use settings::{Cell, Field, Form, Input, Settings};

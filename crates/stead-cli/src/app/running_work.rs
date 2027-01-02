@@ -32,11 +32,21 @@ pub(crate) fn reported(record: &ThreadRecord) -> &[BackgroundWork] {
     }
 }
 
-/// What follows "idle" wherever the state of an idle Thread shows, while Background work runs for
-/// it: "2 running".
-pub(crate) fn idle_running(activity: Activity, record: &ThreadRecord) -> Option<String> {
+/// How much Background work runs, as it follows "idle": "2 running".
+pub(crate) fn running_count(record: &ThreadRecord) -> Option<String> {
     let count = reported(record).len();
-    (activity == Activity::Idle && count > 0).then(|| format!("{count} running"))
+    (count > 0).then(|| format!("{count} running"))
+}
+
+/// Whether the agent of a Thread in this state is idle: also after a Turn that was interrupted,
+/// which can leave Background work running.
+fn is_at_rest(activity: Activity) -> bool {
+    matches!(activity, Activity::Idle | Activity::Interrupted)
+}
+
+/// What follows the state of an idle Thread wherever that shows, while Background work runs for it.
+pub(crate) fn idle_running(activity: Activity, record: &ThreadRecord) -> Option<String> {
+    running_count(record).filter(|_| is_at_rest(activity))
 }
 
 /// Which entry of the list it is: the Subagent's own, or else the Background work's.
@@ -237,8 +247,10 @@ impl ViewState<'_> {
         let is_asked = self.unanswered.values().any(
             |body| matches!(body, RequestBody::ThreadStop { thread_id: it } if it == thread_id),
         );
-        let is_idle = self.status == ThreadStatus::Idle && record.state == Activity::Idle;
-        (is_idle && !is_asked && !reported(record).is_empty()).then_some(thread_id)
+        // On a terminal Tab, nothing says what would stop.
+        let is_idle = self.status == ThreadStatus::Idle && is_at_rest(record.state);
+        let is_shown = self.tab_id().is_none();
+        (is_idle && is_shown && !is_asked && !reported(record).is_empty()).then_some(thread_id)
     }
 
     /// Whether the running times in the open list show differently from `now` on.

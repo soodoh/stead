@@ -368,6 +368,20 @@ fn stop_on_an_idle_thread_stops_all_of_its_background_work() {
 }
 
 #[test]
+fn work_that_an_interrupted_turn_left_running_shows_and_stops_too() {
+    let steady = a_steady(json!({ "state": "interrupted", "background_work": two_running() }));
+    let mut driver = open(&steady);
+
+    assert_shows(&driver, "Interrupted · 2 running");
+    assert_shows(&driver, "connected · idle · 2 running");
+
+    driver.key(control('c'));
+    driver.key(control('c'));
+    wait_for_result(&mut driver, ResponseBody::ThreadStopRequested);
+    assert!(asked(&steady).contains(&stop_all()), "{:?}", asked(&steady));
+}
+
+#[test]
 fn stop_clears_what_is_written_before_it_stops_anything() {
     let steady = a_steady(json!({ "background_work": two_running() }));
     let mut driver = open(&steady);

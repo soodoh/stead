@@ -56,7 +56,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
     CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, Mode, NEEDS_NEWER,
-    ThreadStatus, ViewState, idle_running, running_summary,
+    ThreadStatus, ViewState, running_count, running_summary,
 };
 use crate::config::{IndicatorPosition, View};
 use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
@@ -879,10 +879,11 @@ fn status_words(view: &ViewState<'_>) -> (String, Option<String>) {
     if let Some(subagent) = view.open_subagent() {
         return (subagent.status_name().to_owned(), None);
     }
-    let is_idle = view.status == ThreadStatus::Idle;
-    let running = view.open_thread_record().and_then(|(id, record)| {
-        idle_running(view.activity(id, record), record).filter(|_| is_idle)
-    });
+    // The line says "idle" whatever else the Thread's record makes of it.
+    let record = view.open_thread_record();
+    let running = record
+        .filter(|_| view.status == ThreadStatus::Idle)
+        .and_then(|(_, record)| running_count(record));
     (status, running)
 }
 
