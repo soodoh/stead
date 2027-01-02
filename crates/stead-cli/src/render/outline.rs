@@ -367,6 +367,15 @@ fn body(outline: &Outline, selected: Option<&Target>, area: Rect) -> Vec<Shown> 
                 part: part.clone(),
                 ..title(row, is_selected, area.width)
             });
+            let note_at = TITLE + if row.nested { INDENT } else { 0 };
+            if let Some(note) = &row.note {
+                let note = wrapped(&one_line(note), note_at, area.width);
+                lines.extend(note.into_iter().map(|shown| Shown {
+                    line: shown.line.dim(),
+                    links: shown.links,
+                    part: part.clone(),
+                }));
+            }
             if is_selected {
                 let detail = row.detail.iter().filter(|_| !outline.is_narrow);
                 let detail = detail.flat_map(|text| wrapped(text, TITLE, area.width));

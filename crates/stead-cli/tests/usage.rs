@@ -4,7 +4,8 @@ mod common;
 
 use common::app_driver::{AppDriver, SIZES, SteadTui, assert_app_snapshots};
 use common::fake_steady::FakeSteady;
-use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use common::open_thread::{click_on, find};
+use ratatui::crossterm::event::{KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::style::{Color, Modifier};
 use serde_json::{Value, json};
 use stead_cli::app::pages::route::{PageRoute, PageTab};
@@ -895,34 +896,30 @@ fn the_selected_accounts_detail_has_every_window_and_where_the_reading_is_from()
     assert_shows(&driver, "Profiles: claude, claude-max");
 }
 
-/// The column and row of the first `text` on the screen.
-#[track_caller]
-fn find(driver: &Driver, text: &str) -> (u16, u16) {
-    let screen = driver.screen();
-    let found = screen.lines().enumerate().find_map(|(row, line)| {
-        let line = line.trim_start_matches('"');
-        Some((row, line[..line.find(text)?].chars().count()))
-    });
-    let (row, column) = found.unwrap_or_else(|| panic!("no {text:?} in:\n{screen}"));
-    (u16::try_from(column).unwrap(), u16::try_from(row).unwrap())
-}
-
-#[track_caller]
-fn click_on(driver: &mut Driver, text: &str) {
-    let (column, row) = find(driver, text);
-    driver.mouse(MouseEvent {
-        kind: MouseEventKind::Down(MouseButton::Left),
-        column,
-        row,
-        modifiers: KeyModifiers::NONE,
-    });
-}
-
 /// Whether the first cell of `text` on the screen is dimmed.
 #[track_caller]
 fn is_dimmed(driver: &Driver, text: &str) -> bool {
     let at = find(driver, text);
     driver.buffer()[at].modifier.contains(Modifier::DIM)
+}
+
+#[test]
+fn accounts_with_nothing_left_come_by_how_soon_they_reset() {
+    let steady = a_steady_that_reports(a_report());
+    let later = quota(
+        "over",
+        &[],
+        &[("5h", 105, Some("2026-12-24T18:00:00.000Z"))],
+    );
+    steady.upsert_index_record("quota", "over", later);
+    let sooner = quota(
+        "spent",
+        &[],
+        &[("5h", 100, Some("2026-12-24T13:00:00.000Z"))],
+    );
+    steady.upsert_index_record("quota", "spent", sooner);
+    let driver = open_quota(&steady);
+    assert_order(&driver, &["spent", "over"]);
 }
 
 #[test]
@@ -1003,13 +1000,16 @@ fn threads_that_wait_for_a_reset_are_listed_under_their_account() {
 }
 
 #[test]
-fn a_workflows_waiting_thread_shows_its_run_and_step() {
+fn a_workflows_waiting_thread_shows_its_run_and_step_at_every_size() {
     let steady = a_steady_with_quota();
     let origin = json!({ "run_id": "run-7", "step": "implement" });
     waiting(&steady, "triage", "Triage the issue", "pi", origin);
-    let driver = open_quota(&steady);
-    let line = line_with(&driver, "↳ Triage the issue");
-    assert!(line.contains("Run: run-7 · step implement"), "{line}");
+    let mut driver = open_quota(&steady);
+    for size in SIZES {
+        driver.resize(size);
+        assert_shows(&driver, "↳ Triage the issue");
+        assert_shows(&driver, "Run: run-7 · step implement");
+    }
 }
 
 #[test]

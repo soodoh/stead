@@ -4,9 +4,10 @@
 //! account's tightest window, tightest first, and under it the Threads that wait for its reset.
 //! `%` writes `usage.show` to `config.toml`, which the statusline goes by too.
 //!
-//! Cost & tokens is what the Turns of a period came to, in money or in tokens. The tab asks each connected Environment for a `usage_report` over the range and the Harnesses
-//! that its filters have, merges the answers with [`cost`], and shows them as [`Figures`]. It asks
-//! again when the filters change, when it is opened or reconnected, and every
+//! Cost & tokens is what the Turns of a period came to, in money or in tokens. The tab asks
+//! each connected Environment for a `usage_report` over the range and the Harnesses that its
+//! filters have, merges the answers with [`cost`], and shows them as [`Figures`]. It asks again
+//! when the filters change, when it is opened or reconnected, and every
 //! [minute](REFRESH_MILLIS) while it shows.
 
 use std::cmp::{Ordering, Reverse};
@@ -610,14 +611,12 @@ impl ViewState<'_> {
 
     /// The line of a Thread that waits for its account's reset.
     fn waiting_row(&self, id: &ThreadId, thread: &ThreadRecord) -> Row {
-        let mut right = Vec::new();
-        if let Some(run_id) = &thread.run_id {
-            right.push(format!("Run: {}", one_line(run_id.as_str())));
-        }
-        if let Some(step) = &thread.step {
-            right.push(format!("step {}", one_line(step)));
-        }
-        right.extend(thread.resets_at.map(|resets_at| self.time_to(resets_at)));
+        // Where a Workflow started it, on a line of its own, which no screen cuts short.
+        let origin = thread.run_id.as_ref().zip(thread.step.as_ref());
+        let origin = origin.map(|(run_id, step)| {
+            let run_id = one_line(run_id.as_str());
+            format!("Run: {run_id} · step {}", one_line(step))
+        });
         let open = self.hint(
             Context::OnPage(Page::Usage),
             Action::Open,
@@ -627,7 +626,11 @@ impl ViewState<'_> {
             id: format!("{WAITING}{}", id.as_str()),
             mark: Span::raw("↳"),
             title: one_line(thread.name()),
-            right: right.join(" · "),
+            right: thread
+                .resets_at
+                .map(|resets_at| self.time_to(resets_at))
+                .unwrap_or_default(),
+            note: origin,
             hints: open.into_iter().collect(),
             nested: true,
             ..Row::default()
@@ -766,8 +769,10 @@ impl App {
 /// resets sooner. One without any window that says comes last.
 fn by_tightness(a: &QuotaRecord, b: &QuotaRecord) -> Ordering {
     let tightest = |record: &QuotaRecord| {
-        tightest_window(&record.windows)
-            .map(|window| (window.used / window.limit, window.resets_at))
+        tightest_window(&record.windows).map(|window| {
+            let used = (window.used / window.limit).clamp(0.0, 1.0);
+            (used, window.resets_at)
+        })
     };
     match (tightest(a), tightest(b)) {
         (Some((a, a_resets)), Some((b, b_resets))) => b.total_cmp(&a).then_with(|| {

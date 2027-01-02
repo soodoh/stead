@@ -181,6 +181,8 @@ pub struct Row {
     pub url: Option<String>,
     /// The keys that act on it, for the bottom line.
     pub hints: Vec<Hint>,
+    /// A line under it that always shows, unlike its detail.
+    pub note: Option<String>,
     /// A line over it, which can't be selected, such as what the rows from here on are.
     pub heading: Option<String>,
     /// Whether it belongs to the row over it: it is set in further, and its group doesn't count
