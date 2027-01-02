@@ -30,9 +30,11 @@ pub(crate) mod popover;
 mod popup;
 mod quick_select;
 mod rows;
+mod running_work;
 mod settings;
 mod sidebar;
 pub mod statusline;
+mod stead;
 mod streaming;
 mod subagents;
 pub mod terminal;
@@ -54,7 +56,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
     CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, Mode, NEEDS_NEWER,
-    ThreadStatus, ViewState,
+    ThreadStatus, ViewState, idle_running, running_summary,
 };
 use crate::config::{IndicatorPosition, View};
 use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
@@ -228,8 +230,10 @@ struct ThreadAreas {
     output: Rect,
     /// The Pending messages, which is empty if there are none.
     pending: Rect,
-    /// The docked question or status banner, between `pending` and `border`.
+    /// The docked question or status banner, between `pending` and `running`.
     dock: Rect,
+    /// The line that counts what runs, which is empty if nothing does.
+    running: Rect,
     /// The composer's top border.
     border: Rect,
     composer: Rect,
@@ -272,6 +276,8 @@ impl ThreadAreas {
         let below_composer = area.height.saturating_sub(composer + 1);
         let statusline = statusline::height(view, below_composer);
         let room = below_composer.saturating_sub(statusline);
+        let running = u16::from(room > 0 && !view.running_work().is_empty());
+        let room = room - running;
         let dock = dock::height(view, area.width, room);
         let above_dock = room.saturating_sub(dock);
         let pending = pending::height(view, above_dock);
@@ -281,6 +287,7 @@ impl ThreadAreas {
             output,
             pending,
             dock,
+            running,
             border,
             composer,
             statusline,
@@ -290,6 +297,7 @@ impl ThreadAreas {
             Constraint::Length(output),
             Constraint::Length(pending),
             Constraint::Length(dock),
+            Constraint::Length(running),
             Constraint::Length(1),
             Constraint::Length(composer - 1),
             Constraint::Length(statusline),
@@ -309,6 +317,7 @@ impl ThreadAreas {
                 width: area.width,
                 ..dock
             },
+            running,
             border: Rect {
                 x: area.x,
                 width: area.width,
@@ -602,6 +611,8 @@ pub(crate) fn hit(view: &ViewState<'_>, size: Size, at: Position) -> Option<Hit>
                 pending::message_at(view, areas.pending, at)
             } else if areas.dock.contains(at) {
                 dock::hit(view, areas.dock, at)
+            } else if areas.running.contains(at) || is_on_count(view, areas.status, at) {
+                Some(Hit::RunningWork)
             } else if areas.statusline.contains(at) {
                 statusline::hit(view, areas.statusline, at).map(Hit::Statusline)
             } else if areas.border.contains(at) || areas.composer.contains(at) {
@@ -740,6 +751,7 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     };
     pending::draw(frame, view, marks, areas.pending);
     dock::draw(frame, view, areas.dock);
+    draw_running(frame, view, areas.running);
     let has_focus = view.focus == Focus::Composer;
     let label = composer_label(view);
     let border_mode = thread_mode_indicator(view, IndicatorPosition::ComposerBorder);
@@ -771,6 +783,34 @@ fn draw_thread(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
     }
     statusline::draw(frame, view, areas.statusline);
     draw_status(frame, view, areas.status);
+}
+
+/// The line above the composer that counts what runs, with the key that lists it.
+fn draw_running(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let Some(summary) = running_summary(&view.running_work()) else {
+        return;
+    };
+    let left = vec![gutter("●").yellow(), summary.into()];
+    let key = view
+        .loaded
+        .keymap
+        .key_for(view.context, Action::ShowRunningWork);
+    // At least two spaces go between the two sides, or the key has no place.
+    let hint = key.map(|key| {
+        fitting(&left, area.width, |is_tight| {
+            if is_tight {
+                key.clone()
+            } else {
+                format!("{key} lists")
+            }
+        })
+    });
+    let room = usize::from(area.width).saturating_sub(width_of(&left) + 2);
+    let hint = hint.filter(|hint| hint.width() <= room).map(Stylize::dim);
+    frame.render_widget(spread(left, hint.into_iter().collect(), area.width), area);
 }
 
 /// What the line above the composer says: where what is written in a Subagent View goes, or
@@ -827,13 +867,8 @@ fn gutter(mark: &str) -> Span<'static> {
     Span::raw(format!("{mark:<width$}", width = usize::from(GUTTER)))
 }
 
-fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
-    let connection = match view.connection {
-        ConnectionState::Connecting => "connecting".yellow(),
-        ConnectionState::Connected => "connected".green(),
-        ConnectionState::Reconnecting => "reconnecting".yellow(),
-        ConnectionState::Stopped => "stopped".yellow(),
-    };
+/// How the Thread's state reads in the status line, and how much runs for it while it is idle.
+fn status_words(view: &ViewState<'_>) -> (String, Option<String>) {
     let spinner = view.pulse().spinner();
     let status = match view.status {
         ThreadStatus::Opening => "opening".to_owned(),
@@ -841,10 +876,44 @@ fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
         ThreadStatus::Working => format!("{spinner} working"),
         ThreadStatus::Interrupting => format!("{spinner} interrupting"),
     };
+    if let Some(subagent) = view.open_subagent() {
+        return (subagent.status_name().to_owned(), None);
+    }
+    let is_idle = view.status == ThreadStatus::Idle;
+    let running = view.open_thread_record().and_then(|(id, record)| {
+        idle_running(view.activity(id, record), record).filter(|_| is_idle)
+    });
+    (status, running)
+}
+
+/// Whether `at` is on the state in the status line while that counts what runs.
+fn is_on_count(view: &ViewState<'_>, area: Rect, at: Position) -> bool {
+    let (status, Some(running)) = status_words(view) else {
+        return false;
+    };
+    // Something else has the line then.
+    let is_taken = view.find.is_some() || view.copying_on(&CopySource::Conversation).is_some();
+    let before = width_of(&[connection_word(view), " · ".dim()]);
+    let width = status.width() + " · ".width() + running.width();
+    let from = usize::from(at.x.saturating_sub(area.x));
+    !is_taken && area.contains(at) && (before..before + width).contains(&from)
+}
+
+fn connection_word(view: &ViewState<'_>) -> Span<'static> {
+    match view.connection {
+        ConnectionState::Connecting => "connecting".yellow(),
+        ConnectionState::Connected => "connected".green(),
+        ConnectionState::Reconnecting => "reconnecting".yellow(),
+        ConnectionState::Stopped => "stopped".yellow(),
+    }
+}
+
+fn draw_status(frame: &mut Frame<'_>, view: &ViewState<'_>, area: Rect) {
+    let connection = connection_word(view);
     let subagent = view.open_subagent();
-    let status = match &subagent {
-        Some(subagent) => subagent.status_name().to_owned(),
-        None => status,
+    let status = match status_words(view) {
+        (status, Some(running)) => format!("{status} · {running}"),
+        (status, None) => status,
     };
     let mut spans = vec![connection.clone(), " · ".dim(), status.into()];
     // That Steady can't be reached matters more than what is looked for, so it goes in front.
@@ -965,7 +1034,18 @@ fn key_hint(view: &ViewState<'_>) -> Option<String> {
             _ => key,
         });
         let key = cancel.or_else(|| key_for(Action::StopTurn))?;
-        return Some(format!("{key} interrupt"));
+        let ends = if view.stop_ends_background_work() {
+            ", ends Background work"
+        } else {
+            ""
+        };
+        return Some(format!("{key} interrupt{ends}"));
+    }
+    if view.cancel_step_past_insert() == CancelStep::StopBackgroundWork {
+        return cancel.map(|key| match step {
+            CancelStep::LeaveInsert => format!("{key} {key} stop"),
+            _ => format!("{key} stop"),
+        });
     }
     let is_empty = view.composer.text().is_empty();
     let quit_if_empty = is_empty.then(|| key_for(Action::QuitIfEmpty)).flatten();

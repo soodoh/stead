@@ -12,6 +12,8 @@ pub(crate) enum CancelStep {
     LeaveInsert,
     Interrupt,
     ClearComposer,
+    /// Stops the Background work of an idle Thread.
+    StopBackgroundWork,
     /// It asks, and the next press quits.
     Quit,
 }
@@ -21,7 +23,14 @@ impl ViewState<'_> {
     pub(crate) fn cancel_step(&self) -> CancelStep {
         if self.context == Context::Composer(ComposerMode::Insert) {
             CancelStep::LeaveInsert
-        } else if self.status == ThreadStatus::Working {
+        } else {
+            self.cancel_step_past_insert()
+        }
+    }
+
+    /// What `C-c` does once INSERT has been left.
+    pub(crate) fn cancel_step_past_insert(&self) -> CancelStep {
+        if self.status == ThreadStatus::Working {
             CancelStep::Interrupt
         } else if self.is_thread()
             && self.tab_id().is_none()
@@ -29,6 +38,8 @@ impl ViewState<'_> {
             && !(self.composer.text().is_empty() && self.composer.attachments().is_empty())
         {
             CancelStep::ClearComposer
+        } else if self.stoppable_work().is_some() {
+            CancelStep::StopBackgroundWork
         } else {
             CancelStep::Quit
         }
@@ -51,6 +62,7 @@ impl App {
                     composer.replace("");
                 }
             }
+            CancelStep::StopBackgroundWork => return self.stop_all_work().into_iter().collect(),
             CancelStep::Quit => return self.confirm_quit(Action::Cancel, asked),
         }
         Vec::new()

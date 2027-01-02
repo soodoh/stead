@@ -10,7 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use stead_protocol::Timestamp;
 use stead_protocol::layout::TabKind;
-use stead_protocol::request::{ErrorCode, Outcome, RequestBody, RequestError, ResponseBody};
+use stead_protocol::request::{
+    ErrorCode, Outcome, ProfileSwitchTiming, RequestBody, RequestError, ResponseBody,
+};
 use stead_protocol::thread::{ThreadOptions, UsageLimitResume};
 use stead_protocol::thread_log::{
     ApprovalOption, ApprovalOptionId, ApprovalOptionKind, ChoiceId, HarnessRequestId,
@@ -50,6 +52,8 @@ pub(crate) enum BannerAction {
     SetupContinue,
     OpenSetupTerminal,
     ContinueInterrupted,
+    ApplyProfileSettings,
+    CancelProfileSwitch,
 }
 
 impl BannerAction {
@@ -62,6 +66,8 @@ impl BannerAction {
             Self::SetupContinue => "Continue anyway",
             Self::OpenSetupTerminal => "Open setup Terminal",
             Self::ContinueInterrupted => "Continue",
+            Self::ApplyProfileSettings => "Apply now",
+            Self::CancelProfileSwitch => "Cancel switch",
         }
     }
 }
@@ -317,6 +323,7 @@ pub(crate) enum Docked<'a> {
     UsageLimit(UsageLimitBanner<'a>),
     SetupFailed(SetupFailedBanner<'a>),
     Interrupted(InterruptedBanner<'a>),
+    ProfilePending(ProfilePendingBanner<'a>),
 }
 
 /// Snapshot of the docked question for rendering and hit-testing.
@@ -402,6 +409,23 @@ impl InterruptedBanner<'_> {
     }
 }
 
+/// What of the Harness profile waits for the Thread's Background work.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProfilePendingBanner<'a> {
+    /// Changed settings of the profile that it runs with.
+    pub(crate) settings: bool,
+    /// The profile that it switches to.
+    pub(crate) switch_to: Option<&'a str>,
+}
+
+impl ProfilePendingBanner<'_> {
+    pub(crate) fn actions(&self) -> Vec<BannerAction> {
+        let apply = self.settings.then_some(BannerAction::ApplyProfileSettings);
+        let cancel = self.switch_to.map(|_| BannerAction::CancelProfileSwitch);
+        apply.into_iter().chain(cancel).collect()
+    }
+}
+
 impl Docked<'_> {
     pub(crate) fn banner_actions(&self) -> Vec<BannerAction> {
         match self {
@@ -409,6 +433,7 @@ impl Docked<'_> {
             Self::UsageLimit(b) => b.actions(),
             Self::SetupFailed(b) => b.actions(),
             Self::Interrupted(b) => b.actions(),
+            Self::ProfilePending(b) => b.actions(),
         }
     }
 }
@@ -811,7 +836,14 @@ impl<'a> ViewState<'a> {
                 });
                 Some(Docked::Interrupted(InterruptedBanner { reason, error }))
             }
-            _ => None,
+            _ => {
+                let banner = ProfilePendingBanner {
+                    settings: record.pending_profile_settings,
+                    switch_to: record.pending_profile_switch.as_deref(),
+                };
+                let waits = !banner.actions().is_empty();
+                waits.then_some(Docked::ProfilePending(banner))
+            }
         }
     }
 
@@ -1750,6 +1782,14 @@ impl App {
             BannerAction::ContinueInterrupted => {
                 self.send_message(CONTINUE_INTERRUPTED.to_owned(), Vec::new(), None)
             }
+            BannerAction::ApplyProfileSettings => {
+                let body = RequestBody::ThreadApplyProfileSettings { thread_id };
+                vec![Effect::Request(body)]
+            }
+            BannerAction::CancelProfileSwitch => {
+                let body = RequestBody::ThreadCancelProfileSwitch { thread_id };
+                vec![Effect::Request(body)]
+            }
         }
     }
 
@@ -2017,12 +2057,23 @@ impl App {
                 self.fail(error.message);
             }
             (
-                RequestBody::ThreadSetOptions { options, .. },
+                RequestBody::ThreadSetOptions {
+                    options,
+                    on_background_work,
+                    ..
+                },
                 Outcome::Result(ResponseBody::ThreadOptionsSet { thread }),
             ) => {
                 self.index.apply_options(&thread);
                 if let Some(profile) = options.profile {
-                    self.inform(format!("Switched profile to {profile}"));
+                    // One that waits leaves the Thread as it was.
+                    let waits = on_background_work == Some(ProfileSwitchTiming::WhenFinished)
+                        && thread.profile != profile;
+                    self.inform(if waits {
+                        format!("Switching to {profile} once the Background work finishes")
+                    } else {
+                        format!("Switched profile to {profile}")
+                    });
                 } else if let Some(model) = options.model {
                     if model.is_empty() {
                         self.inform("Reset model to default".to_owned());

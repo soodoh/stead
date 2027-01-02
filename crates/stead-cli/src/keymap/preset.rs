@@ -55,6 +55,7 @@ const GLOBAL: &[(&str, Action)] = &[
     ("prefix b", Action::ToggleSidebar),
     ("prefix o", Action::ThreadOptions),
     ("prefix F", Action::PickFile),
+    ("prefix g", Action::ShowRunningWork),
     ("F1", Action::Help),
     ("prefix ?", Action::Help),
     ("prefix prefix", Action::SendPrefix),

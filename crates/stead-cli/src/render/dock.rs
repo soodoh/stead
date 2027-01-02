@@ -18,8 +18,9 @@ use super::highlight::Colors;
 use super::hyperlink;
 use super::markdown;
 use crate::app::{
-    BannerAction, DockHit, Docked, DockedQuestion, Hit, InterruptedBanner, SetupFailedBanner,
-    UsageLimitBanner, ViewState, choice_label, clean_inline, clean_multiline, dock_thread_context,
+    BannerAction, DockHit, Docked, DockedQuestion, Hit, InterruptedBanner, ProfilePendingBanner,
+    SetupFailedBanner, UsageLimitBanner, ViewState, choice_label, clean_inline, clean_multiline,
+    dock_thread_context,
 };
 use crate::keymap::Action;
 use crate::text::{truncate, wrap};
@@ -28,6 +29,7 @@ const QUESTION_COLOR: Color = Color::Yellow;
 const USAGE_LIMIT_COLOR: Color = Color::LightRed;
 const SETUP_FAILED_COLOR: Color = Color::Red;
 const INTERRUPTED_COLOR: Color = Color::Yellow;
+const PENDING_PROFILE_COLOR: Color = Color::Yellow;
 
 /// One rendered dock line, with its clickable column spans and optional OSC 8 links.
 struct DockLine {
@@ -174,9 +176,10 @@ fn max_dock_height(docked: &Docked<'_>, room: u16) -> u16 {
                 (room * 3 / 5).max(4).min(room.saturating_sub(3))
             }
         }
-        Docked::UsageLimit(_) | Docked::SetupFailed(_) | Docked::Interrupted(_) => {
-            room.saturating_sub(2).clamp(2, 7)
-        }
+        Docked::UsageLimit(_)
+        | Docked::SetupFailed(_)
+        | Docked::Interrupted(_)
+        | Docked::ProfilePending(_) => room.saturating_sub(2).clamp(2, 7),
     }
 }
 
@@ -195,6 +198,7 @@ fn build_lines(
         Docked::UsageLimit(b) => build_usage_limit_lines(view, b, width, max_height),
         Docked::SetupFailed(b) => build_setup_failed_lines(b, width, max_height),
         Docked::Interrupted(b) => build_interrupted_lines(b, width, max_height),
+        Docked::ProfilePending(b) => build_profile_pending_lines(b, width, max_height),
     }
 }
 
@@ -569,6 +573,32 @@ fn build_interrupted_lines(
         INTERRUPTED_COLOR,
         msg,
         banner.error,
+        &banner.actions(),
+        width,
+        max_height,
+    )
+}
+
+fn build_profile_pending_lines(
+    banner: &ProfilePendingBanner<'_>,
+    width: usize,
+    max_height: usize,
+) -> Vec<DockLine> {
+    let (title, msg) = match banner.switch_to {
+        Some(profile) => (
+            "Profile switch pending",
+            format!("Switches to {profile} once the Background work finishes."),
+        ),
+        None => (
+            "Profile settings pending",
+            "Changed settings apply once the Background work finishes.".to_owned(),
+        ),
+    };
+    build_banner_lines(
+        title,
+        PENDING_PROFILE_COLOR,
+        &msg,
+        None,
         &banner.actions(),
         width,
         max_height,
