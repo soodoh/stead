@@ -1174,12 +1174,13 @@ test("the filterset excludes the opencode reader and the other single-threaded b
 	);
 });
 
-test("the filterset excludes deterministic agy binaries and claude_background", () => {
+test("the filterset excludes deterministic agy binaries, claude_background, and claude_orders", () => {
 	const pure = [
 		binary("stead-harness", "agy"),
 		binary("stead-harness", "agy_orders"),
 		binary("stead-harness", "agy_replay"),
 		binary("stead-harness", "claude_background"),
+		binary("stead-harness", "claude_orders"),
 	];
 	const nonPure = [
 		binary("stead-harness", "agy_reader"),
