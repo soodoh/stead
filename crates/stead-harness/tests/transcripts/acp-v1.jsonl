@@ -1,5 +1,5 @@
 {"launch":{"cwd":"/work"}}
-{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}}}}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
 {"command":{"id":"cmd-1","type":"prompt","content":[{"type":"text","text":"Run the tests"},{"type":"attachment","attachment":{"type":"path","path":"/work/notes.md","media_type":"text/markdown"}}]}}
 {"stdout":{"jsonrpc":"2.0","id":0,"error":{"code":-32602,"message":"Invalid params"}}}
 {"stdin":{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
@@ -52,7 +52,7 @@
 {"stdout":{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"aborted"}}}
 {"eof":true}
 {"launch":{"cwd":"/work","session_id":"sess-v1"}}
-{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}}}}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
 {"stdout":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true},"sessionCapabilities":{"fork":{}}},"agentInfo":{"name":"old-agent","version":"0.3.0"},"authMethods":[]}}}
 {"stdin":{"jsonrpc":"2.0","id":1,"method":"session/load","params":{"mcpServers":[],"cwd":"/work","sessionId":"sess-v1"}}}
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run the tests"}}}}}
@@ -64,7 +64,7 @@
 {"stdout":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-v1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Now I"}}}}}
 {"eof":true}
 {"launch":{"cwd":"/work","fork_from":"sess-v1"}}
-{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}}}}}
+{"stdin":{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"stead","title":"Stead","version":"$VERSION"},"capabilities":{"elicitation":{"form":{}},"session":{"rewind":{}}},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false,"session":{"compaction":{},"configOptions":{"boolean":{}}},"subagents":{},"plan":{},"auth":{"terminal":false},"elicitation":{"form":{}}},"clientInfo":{"name":"stead","title":"Stead","version":"$VERSION"}}}}
 {"stdout":{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"fork":{}}},"agentInfo":{"name":"old-agent","version":"0.3.0"},"authMethods":[]}}}
 {"stdin":{"jsonrpc":"2.0","id":1,"method":"session/fork","params":{"sessionId":"sess-v1","cwd":"/work"}}}
 {"stdout":{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-v1-fork"}}}

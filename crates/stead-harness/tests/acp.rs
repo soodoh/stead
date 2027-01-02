@@ -343,6 +343,29 @@ fn an_agent_that_answers_with_v1_is_driven_with_v1() {
 }
 
 #[test]
+fn the_v2_offer_also_says_what_stead_takes_in_v1() {
+    let mut adapter = adapter(new_session());
+    let initialize = written(&mut adapter);
+    // A v1 agent that accepts the offer reads only these, and is offered nothing again.
+    assert_eq!(initialize["params"]["clientInfo"]["name"], "stead");
+    assert_eq!(
+        initialize["params"]["clientCapabilities"],
+        json!({
+            "fs": {"readTextFile": false, "writeTextFile": false},
+            "terminal": false,
+            "auth": {"terminal": false},
+            "elicitation": {"form": {}},
+            "plan": {},
+            "subagents": {},
+            "session": {"compaction": {}, "configOptions": {"boolean": {}}},
+        })
+    );
+
+    feed(&mut adapter, &[result(&initialize, &v1_agent())]);
+    assert_eq!(written(&mut adapter)["method"], "session/new");
+}
+
+#[test]
 fn an_agent_that_refuses_the_v2_offer_is_offered_v1_without_fs_or_terminal() {
     let mut adapter = adapter(new_session());
     let first = written(&mut adapter);

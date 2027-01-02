@@ -1828,13 +1828,20 @@ fn end_holder(
     mut grace: Duration,
     mut exit_seq: Option<Seq>,
 ) -> Result<(), ClientError> {
-    let kill_at = Instant::now() + grace + CLOSE_GRACE;
-    let deadline = kill_at + TEARDOWN_TIMEOUT;
+    // A holder that never answers is given up on then.
+    let mut deadline = Instant::now() + grace + CLOSE_GRACE + TEARDOWN_TIMEOUT;
+    // Set when the holder first answers, so that a slow one leaves its program the whole grace.
+    let mut kill_at = None;
     // The connection also drops when a newer one replaces it, so only a holder that takes none
     // is known to be gone.
     loop {
         match connect_with_grace(&paths.socket, grace) {
             Ok(client) if client.protocol_version() == PROTOCOL_VERSION => {
+                let kill_at = *kill_at.get_or_insert_with(|| {
+                    let kill_at = Instant::now() + CLOSE_GRACE;
+                    deadline = kill_at + TEARDOWN_TIMEOUT;
+                    kill_at
+                });
                 end_connected_holder(client, kill_at, deadline, &mut exit_seq);
             }
             Ok(client) => {
@@ -1847,7 +1854,8 @@ fn end_holder(
                 remove_holder_files(paths);
                 return Ok(());
             }
-            Err(ClientError::Io(_) | ClientError::UnexpectedEof) => {}
+            // A busy holder may be slow to answer.
+            Err(ClientError::Io(_) | ClientError::UnexpectedEof | ClientError::TimedOut) => {}
             Err(error) => return Err(error),
         }
         if Instant::now() >= deadline {
@@ -1957,7 +1965,62 @@ pub(super) fn terminal_environment(
 mod tests {
     use super::*;
     use crate::database::{Database, MIGRATIONS};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+    use stead_holder::protocol::{self, ClientMessage};
     use stead_protocol::project::ProjectId;
+
+    #[test]
+    fn a_holder_that_is_slow_to_answer_is_tried_again_and_keeps_its_grace() {
+        // Short, because a socket's path must be.
+        let id = random::uuid().unwrap().to_string();
+        let dir = std::env::temp_dir().join(format!("stead-slow-{}", &id[..8]));
+        fs::create_dir_all(&dir).unwrap();
+        let paths = HolderPaths {
+            socket: dir.join("h.sock"),
+            spool: dir.join("h.spool"),
+        };
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let socket = paths.socket.clone();
+        let holder = thread::spawn(move || {
+            // It takes the first connection and never answers.
+            let silent = listener.accept().unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            // Taken before the answer, so no wait that follows it can look shorter than it was.
+            let answered = Instant::now();
+            let welcome = HolderMessage::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+            };
+            stream
+                .write_all(&protocol::encode(&welcome).unwrap())
+                .unwrap();
+            let mut decoder = protocol::Decoder::<ClientMessage>::new();
+            let mut buf = [0; 4096];
+            let mut signals = Vec::new();
+            while !signals.contains(&Signal::Kill) {
+                let read = stream.read(&mut buf).unwrap();
+                assert_ne!(read, 0, "closed after {signals:?}");
+                decoder.push(&buf[..read]);
+                while let Some(message) = decoder.next_message().unwrap() {
+                    if let ClientMessage::Signal { signal } = message {
+                        signals.push(signal);
+                    }
+                }
+            }
+            let killed_after = answered.elapsed();
+            // It has ended by the next connection.
+            fs::remove_file(socket).unwrap();
+            drop((listener, silent, stream));
+            (signals, killed_after)
+        });
+
+        stop_pty_holder_socket(&paths, None).unwrap();
+
+        let (signals, killed_after) = holder.join().unwrap();
+        assert_eq!(signals, [Signal::Hangup, Signal::Kill]);
+        assert!(killed_after >= CLOSE_GRACE, "{killed_after:?}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn publish_ephemeral_if_present_never_resurrects_deleted_record() {
