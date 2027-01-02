@@ -94,6 +94,7 @@ const PURE_BINARIES: BinaryName[] = [
 		"claude",
 		"claude_background",
 		"claude_controls",
+		"claude_orders",
 		"claude_replay",
 		"claude_session",
 		"claude_steers",
