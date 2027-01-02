@@ -34,6 +34,7 @@ use crate::protocol::{
 use crate::spool::{CommandId, LinkId, MAX_LINK_FRAME_LEN, Seq};
 
 pub use crate::pipe::SpawnSpec;
+pub use crate::scope::HolderPlacement;
 
 /// Read buffer size for decoding frames from a holder socket.
 const READ_BUF_LEN: usize = 64 * 1024;
@@ -83,6 +84,10 @@ pub struct SpawnedHolder {
     pub pid: u32,
     /// The resolved socket and spool paths the holder is using.
     pub paths: HolderPaths,
+    /// How the detached holder was placed outside Steady's lifecycle.
+    pub placement: HolderPlacement,
+    /// Fallback warning emitted when systemd transient scope placement could not be used.
+    pub warning: Option<String>,
 }
 
 /// Why a holder client operation failed.
@@ -218,6 +223,8 @@ pub fn spawn_detached(request: &HolderSpawnRequest) -> Result<SpawnedHolder, Cli
         id: request.id.clone(),
         pid: started.pid,
         paths: HolderPaths::new(started.socket, started.spool),
+        placement: started.placement,
+        warning: started.warning,
     })
 }
 

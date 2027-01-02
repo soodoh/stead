@@ -1710,6 +1710,9 @@ impl Terminals {
                 return record_err(spawn_failed(format!("cannot spawn PTY holder: {error}")));
             }
         };
+        if let Some(warning) = &spawned.warning {
+            tracing::warn!(%terminal_id, %holder_id, %warning, "holder fell back to setsid");
+        }
 
         // From here on clients may learn of the Terminal from the Environment index. Any attach
         // waits until `register_runner` finishes.
@@ -2106,6 +2109,14 @@ impl Terminals {
                 );
             }
         };
+        if let Some(warning) = &spawned.warning {
+            tracing::warn!(
+                %terminal_id,
+                holder_id = %new_holder_id,
+                %warning,
+                "holder fell back to setsid"
+            );
+        }
 
         let protocol_version = client.protocol_version();
         let restarted = StoredTerminal {
