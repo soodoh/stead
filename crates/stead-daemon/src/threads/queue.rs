@@ -191,7 +191,9 @@ pub fn send_now(
     let (intended_path, will_be_suppressed) =
         messages::resolve_path(tx, thread_id, &mapping, FollowUp::Steer, profiles, now)?;
     // An interrupt ends the question along with its Turn; otherwise refuse before mutating.
-    if intended_path != Path::Queue && mapping.has_blocking_question() {
+    if threads::waiting_project_trust(tx, thread_id)?.is_some()
+        || (intended_path != Path::Queue && mapping.has_blocking_question())
+    {
         return Ok(messages::question_pending());
     }
     usage_limits::cancel(tx, thread_id, true, now)?;

@@ -115,8 +115,8 @@ use super::attachments::{self, UsedBy};
 use super::harness_sessions::{self, SessionStart};
 use super::thread_log::{from_sql, to_sql};
 use super::{
-    WriteTx, environment_index, get_timestamp, holders, json, links, open_items, search, terminals,
-    usage_limit_resumes, worktrees,
+    WriteTx, environment_index, get_timestamp, holders, json, links, open_items, open_requests,
+    search, terminals, usage_limit_resumes, worktrees,
 };
 use crate::needs_you::{self, Owner};
 use crate::threads::index::created_at_from_id;
@@ -1098,6 +1098,60 @@ pub fn worktree_id(connection: &Connection, thread_id: &ThreadId) -> rusqlite::R
         .map(Option::flatten)
 }
 
+/// The Project whose pi project-trust decision `thread_id` is currently waiting on, if any.
+pub fn waiting_project_trust(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Option<ProjectId>> {
+    connection
+        .prepare_cached("SELECT waiting_project_trust FROM threads WHERE id = ?1")?
+        .query_row([thread_id.as_str()], |row| {
+            Ok(row.get::<_, Option<String>>(0)?.map(ProjectId::new))
+        })
+        .optional()
+        .map(Option::flatten)
+}
+
+/// Records or clears the Project whose pi project-trust decision `thread_id` is waiting on.
+pub fn set_waiting_project_trust(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    project_id: Option<&ProjectId>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE threads SET waiting_project_trust = ?2 WHERE id = ?1")?
+        .execute(params![
+            thread_id.as_str(),
+            project_id.map(ProjectId::as_str),
+        ])?;
+    Ok(())
+}
+
+/// Clears `waiting_project_trust` for every Thread waiting on `project_id` and wakes each
+/// Thread's Harness runner so it can re-evaluate and launch (or ask if still undecided).
+pub fn clear_waiting_project_trust_for_project(
+    tx: &mut WriteTx<'_>,
+    project_id: &ProjectId,
+) -> rusqlite::Result<Vec<ThreadId>> {
+    let waiting: Vec<ThreadId> = tx
+        .prepare_cached(
+            "SELECT id FROM threads WHERE waiting_project_trust = ?1 ORDER BY position",
+        )?
+        .query_map([project_id.as_str()], |row| {
+            Ok(ThreadId::new(row.get::<_, String>(0)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if !waiting.is_empty() {
+        tx.prepare_cached(
+            "UPDATE threads SET waiting_project_trust = NULL WHERE waiting_project_trust = ?1",
+        )?
+        .execute([project_id.as_str()])?;
+        for thread_id in &waiting {
+            tx.wake_harness(thread_id);
+        }
+    }
+    Ok(waiting)
+}
+
 /// Permanently deletes a Thread together with its log, queue, open requests, Needs you items,
 /// outbox, Harness sessions, links and any `thread` record in the Environment index. Its holders
 /// stay in the registry until the Harness supervisor, which this tells, has ended them. Returns
@@ -1118,6 +1172,11 @@ pub fn delete_with_options(
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
     let worktree_id = worktree_id(tx, thread_id)?;
+    let held_trust_projects: Vec<ProjectId> =
+        open_requests::open_project_trust_on_thread(tx, thread_id)?
+            .into_iter()
+            .map(|(project_id, _)| project_id)
+            .collect();
     let affected_project = open_items::remove_thread_rows(tx, thread_id)?;
     terminals::delete_by_thread(tx, thread_id, now)?;
     terminals::delete_ephemeral_by_thread(tx, thread_id, now)?;
@@ -1167,6 +1226,13 @@ pub fn delete_with_options(
         });
         // A request that waits to take one of its messages back looks again.
         tx.withdrawal_settled();
+        // If this Thread held an open project-trust question, wake any sibling Threads waiting on
+        // the same Project so one of them asks the owner.
+        for project_id in held_trust_projects {
+            if open_requests::open_project_trust_for_project(tx, &project_id)?.is_empty() {
+                clear_waiting_project_trust_for_project(tx, &project_id)?;
+            }
+        }
     }
     Ok(deleted > 0)
 }

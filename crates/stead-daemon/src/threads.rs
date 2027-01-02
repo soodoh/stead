@@ -249,6 +249,12 @@ pub fn interrupt(
     if threads::state(tx, thread_id)?.is_none() {
         return Ok(unknown_thread());
     }
+    if threads::waiting_project_trust(tx, thread_id)?.is_some() {
+        return Ok(refuse(
+            ErrorCode::ThreadNotWorking,
+            "the Thread has no Turn to interrupt",
+        ));
+    }
     let mapping = harness_sessions::mapping(tx, thread_id)?;
     if !mapping.is_working_visible() {
         return Ok(refuse(
@@ -440,8 +446,19 @@ fn answer_question_as(
         Ok(request) => request,
         Err(refusal) => return Ok(refusal),
     };
-    let RequestPayload::Question { questions } = &request.payload else {
-        return Ok(not_a_question());
+    let questions = match &request.payload {
+        RequestPayload::Question { questions } => questions,
+        RequestPayload::ProjectTrust {
+            project_id,
+            questions,
+        } => {
+            let project_id = project_id.clone();
+            let questions = questions.clone();
+            return crate::project_trust::answer_question(
+                tx, by, thread_id, request, project_id, &questions, answers, profiles, now,
+            );
+        }
+        RequestPayload::Approval { .. } => return Ok(not_a_question()),
     };
     let to_harness = |answer: &PromptAnswer| HarnessQuestionAnswer {
         question_id: QuestionId::new(answer.prompt_id.as_str()),
@@ -492,8 +509,14 @@ pub fn dismiss_question(
         Ok(request) => request,
         Err(refusal) => return Ok(refusal),
     };
-    if !matches!(request.payload, RequestPayload::Question { .. }) {
-        return Ok(not_a_question());
+    match request.payload {
+        RequestPayload::Question { .. } => {}
+        RequestPayload::ProjectTrust { .. } => {
+            return Ok(invalid_answer(
+                "a project-trust question cannot be dismissed; choose `trusted` or `untrusted`",
+            ));
+        }
+        RequestPayload::Approval { .. } => return Ok(not_a_question()),
     }
     let settled = Settled {
         status: RequestStatus::Dismissed,
@@ -746,7 +769,7 @@ fn running_subagent(
 fn already_answered(request: &StoredRequest) -> Outcome {
     let what = match request.payload {
         RequestPayload::Approval { .. } => "approval request",
-        RequestPayload::Question { .. } => "question",
+        RequestPayload::Question { .. } | RequestPayload::ProjectTrust { .. } => "question",
     };
     let how = match (request.status, &request.resolved_by) {
         (RequestStatus::Dismissed, Some(by)) => format!("dismissed by {}", by.describe()),

@@ -6,7 +6,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use stead_protocol::Timestamp;
 use stead_protocol::environment_index::IndexRecord;
 use stead_protocol::git_status::GIT_STATUS_RECORD_KIND;
-use stead_protocol::project::{PROJECT_RECORD_KIND, Project, ProjectId};
+use stead_protocol::project::{PROJECT_RECORD_KIND, Project, ProjectId, ProjectTrustDecision};
 
 use super::{WriteTx, checkpoints, environment_index, open_items, terminals, threads, worktrees};
 use crate::profile::Profiles;
@@ -91,6 +91,34 @@ pub fn by_path(connection: &Connection, path: &str) -> rusqlite::Result<Option<P
         .optional()
 }
 
+/// Stead's stored pi project-trust decision for `project_id`, if one has been saved.
+pub fn pi_trust(
+    connection: &Connection,
+    project_id: &ProjectId,
+) -> rusqlite::Result<Option<ProjectTrustDecision>> {
+    let stored: Option<Option<bool>> = connection
+        .prepare_cached("SELECT pi_trust FROM projects WHERE id = ?1")?
+        .query_row([project_id.as_str()], |row| row.get(0))
+        .optional()?;
+    Ok(stored.flatten().map(ProjectTrustDecision::from_trusted))
+}
+
+/// Stores or clears Stead's pi project-trust decision for `project_id`. Returns whether the
+/// Project exists.
+pub fn set_pi_trust(
+    tx: &mut WriteTx<'_>,
+    project_id: &ProjectId,
+    decision: Option<ProjectTrustDecision>,
+) -> rusqlite::Result<bool> {
+    let updated = tx
+        .prepare_cached("UPDATE projects SET pi_trust = ?2 WHERE id = ?1")?
+        .execute(params![
+            project_id.as_str(),
+            decision.map(ProjectTrustDecision::is_trusted),
+        ])?;
+    Ok(updated > 0)
+}
+
 /// Updates a Project's title and publishes its Environment index record. Returns `None` when
 /// there is no such Project.
 pub fn rename(
@@ -173,6 +201,7 @@ pub fn remove(
     profiles: &Profiles,
     now: Timestamp,
 ) -> rusqlite::Result<bool> {
+    crate::project_trust::cancel_for_project(tx, project_id, profiles, now)?;
     open_items::delete_project(tx, project_id, now)?;
     let unlinked = threads::unlink_project(tx, project_id)?;
     terminals::delete_by_project(tx, project_id, now)?;

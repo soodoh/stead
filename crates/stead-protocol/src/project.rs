@@ -34,3 +34,62 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
 }
+
+/// Whether the owner trusts project-level pi files in a Project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectTrustDecision {
+    /// Trust the Project's pi configuration (`--approve`).
+    Trusted,
+    /// Do not trust the Project's pi configuration (`--no-approve`).
+    Untrusted,
+}
+
+impl ProjectTrustDecision {
+    /// Whether this decision allows loading project-level pi files.
+    pub const fn is_trusted(self) -> bool {
+        matches!(self, Self::Trusted)
+    }
+
+    /// Converts a boolean trust flag (`true` = trusted, `false` = untrusted).
+    pub const fn from_trusted(trusted: bool) -> Self {
+        if trusted {
+            Self::Trusted
+        } else {
+            Self::Untrusted
+        }
+    }
+}
+
+/// Where a Project's effective pi trust decision came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProjectTrustSource {
+    /// Saved in Stead for this Project (overrides `trust.json`).
+    Stead,
+    /// Inherited from a saved decision in pi's `trust.json` covering the Project root.
+    PiTrustFile,
+}
+
+/// Effective and stored pi project-trust state for one Project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct ProjectTrust {
+    /// The Project's id.
+    pub project_id: ProjectId,
+    /// Effective decision (`stored`, falling back to `pi_trust_file`), or `None` when undecided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision: Option<ProjectTrustDecision>,
+    /// Where `decision` came from, when decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ProjectTrustSource>,
+    /// Decision saved in Stead for this Project, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<ProjectTrustDecision>,
+    /// Decision found in pi's `trust.json` across enabled pi profiles for the Project root, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_trust_file: Option<ProjectTrustDecision>,
+}

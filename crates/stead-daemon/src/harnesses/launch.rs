@@ -36,6 +36,7 @@ use crate::database::holders::{self, Holder, HolderKind, HolderOwner, HolderStat
 use crate::database::{WriteTx, outbox, thread_log, threads, untested_notices};
 use crate::model_options::ModelOptions;
 use crate::profile::{ContinuationKey, Profiles, Variables, agy_data_dir};
+use crate::project_trust::{LaunchTrust, LaunchTrustSnapshot};
 use crate::settings::atomic;
 use crate::{handoff, model_options, random};
 
@@ -55,6 +56,7 @@ enum Claim {
 struct PendingClaim {
     holder: Holder,
     expected_session: ExpectedSession,
+    expected_project_trust: Option<LaunchTrustSnapshot>,
     native_id: Option<NativeSessionId>,
     continuation_key: ContinuationKey,
     session_process: SessionProcess,
@@ -103,6 +105,11 @@ fn claim_slot(
         || current.pending_rewind != claim.expected_session.pending_rewind
         || current.instructions_fingerprint != claim.expected_session.instructions_fingerprint
         || current.prompt_instructions != claim.expected_session.prompt_instructions
+    {
+        return Ok(Claim::Retry);
+    }
+    if let Some(snapshot) = &claim.expected_project_trust
+        && !crate::project_trust::snapshot_matches(tx, thread_id, snapshot)?
     {
         return Ok(Claim::Retry);
     }
@@ -169,6 +176,14 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         if !database.read(|connection| should_launch(connection, thread_id))? {
             return Ok(None);
         }
+        let (project_trust, expected_project_trust) =
+            match crate::project_trust::ensure_launch_trust(context, thread_id)? {
+                LaunchTrust::Ready {
+                    project_trust,
+                    snapshot,
+                } => (project_trust, snapshot),
+                LaunchTrust::Waiting => return Ok(None),
+            };
         let now = (context.clock)();
         let holder_id = HolderId::new(random::ulid(now)?.to_string())?;
         let paths =
@@ -191,7 +206,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
             profile_slug,
             harness,
             expected_session,
-        } = match prepare(context, thread_id, &holder_id, &paths.socket)? {
+        } = match prepare(context, thread_id, &holder_id, &paths.socket, project_trust)? {
             Ok(prepared) => prepared,
             Err(problem) => {
                 if !database.read(|connection| should_launch(connection, thread_id))? {
@@ -226,6 +241,7 @@ pub fn launch(context: &Context, thread_id: &ThreadId) -> Result<Option<Process>
         let claim = PendingClaim {
             holder,
             expected_session,
+            expected_project_trust,
             native_id,
             continuation_key,
             session_process: SessionProcess {
@@ -370,6 +386,7 @@ fn prepare(
     thread_id: &ThreadId,
     holder_id: &HolderId,
     holder_socket: &Path,
+    project_trust: Option<bool>,
 ) -> Result<Result<Prepared, Error>, Error> {
     let profiles = context.profiles.current();
     let (thread, mut session) = context.database.read(|connection| {
@@ -653,6 +670,7 @@ fn prepare(
             state_dir: Some(context.paths.state.clone()),
             mcp_server,
             instructions: stead_instructions,
+            project_trust,
             profile: resolved_profile,
             ..HeadlessLaunchRequest::new_session(cwd)
         };
@@ -2395,7 +2413,7 @@ mod tests {
         let holder_id = HolderId::new("01JFQ0000000000000000000AF").unwrap();
         let holder_socket =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
-        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket, None)
             .unwrap()
             .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
@@ -2707,7 +2725,7 @@ mod tests {
         let holder_id = HolderId::new("01JFQ0000000000000000000AG").unwrap();
         let holder_socket =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
-        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket, None)
             .unwrap()
             .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
@@ -3169,7 +3187,7 @@ mod tests {
         let holder_id = HolderId::new("01JFQ0000000000000000000AH").unwrap();
         let holder_socket =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_id).socket;
-        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket)
+        let prepared = prepare(&context, &thread_id, &holder_id, &holder_socket, None)
             .unwrap()
             .unwrap();
         let HarnessAdapter::Agy(mut adapter) = prepared.built.adapter else {
@@ -3945,7 +3963,7 @@ mod tests {
         let holder_1 = HolderId::new("01JFQ0000000000000000000R1").unwrap();
         let socket_1 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_1).socket;
-        let _ = prepare(&context, &resumable_fork_id, &holder_1, &socket_1).unwrap();
+        let _ = prepare(&context, &resumable_fork_id, &holder_1, &socket_1, None).unwrap();
         let (session_r, items_r) = context
             .database
             .read(|conn| {
@@ -3976,7 +3994,7 @@ mod tests {
         let holder_2 = HolderId::new("01JFQ0000000000000000000R2").unwrap();
         let socket_2 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_2).socket;
-        let _ = prepare(&context, &unresumable_fork_id, &holder_2, &socket_2).unwrap();
+        let _ = prepare(&context, &unresumable_fork_id, &holder_2, &socket_2, None).unwrap();
         let (session_u, items_u) = context
             .database
             .read(|conn| {
@@ -4157,6 +4175,7 @@ mod tests {
                     cursor: 0,
                 },
                 expected_session,
+                expected_project_trust: None,
                 native_id,
                 continuation_key,
                 session_process: SessionProcess {
@@ -4182,7 +4201,7 @@ mod tests {
         let holder_1 = HolderId::new("01JFQ0000000000000000000A1").unwrap();
         let socket_1 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_1).socket;
-        let prepared = prepare(&context, &thread_id, &holder_1, &socket_1)
+        let prepared = prepare(&context, &thread_id, &holder_1, &socket_1, None)
             .unwrap()
             .expect("prepare succeeds on active Thread");
 
@@ -4270,7 +4289,7 @@ mod tests {
         let holder_2 = HolderId::new("01JFQ0000000000000000000A2").unwrap();
         let socket_2 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_2).socket;
-        let prepared_2 = prepare(&context, &thread_id, &holder_2, &socket_2)
+        let prepared_2 = prepare(&context, &thread_id, &holder_2, &socket_2, None)
             .unwrap()
             .expect("prepare builds spec");
         let claim_2 = build_pending_claim(prepared_2, holder_2);
@@ -4314,7 +4333,7 @@ mod tests {
         let holder_3 = HolderId::new("01JFQ0000000000000000000A3").unwrap();
         let socket_3 =
             HolderPaths::from_dirs(&context.paths.runtime, &context.paths.state, &holder_3).socket;
-        let prepared_3 = prepare(&context, &thread_id, &holder_3, &socket_3)
+        let prepared_3 = prepare(&context, &thread_id, &holder_3, &socket_3, None)
             .unwrap()
             .expect("prepare builds spec");
         let claim_3 = build_pending_claim(prepared_3, holder_3);

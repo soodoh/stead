@@ -765,6 +765,12 @@ describe("ClientSession (sans-IO core)", () => {
 		).toBe(false);
 		expect(
 			isMutatingRequest({
+				type: "project_trust",
+				project_id: "01KCRT0000PROJECT000000001",
+			}),
+		).toBe(false);
+		expect(
+			isMutatingRequest({
 				type: "usage_report",
 				start: "2026-03-08T05:00:00.000Z",
 				end: "2026-03-09T04:00:00.000Z",
@@ -780,6 +786,8 @@ describe("ClientSession (sans-IO core)", () => {
 			{ type: "project_move", project_id, path: "/work/stead" },
 			{ type: "project_remove", project_id, force: false },
 			{ type: "project_delete", project_id, confirm: true },
+			{ type: "project_set_trust", project_id, decision: "trusted" },
+			{ type: "project_set_trust", project_id },
 		] satisfies RequestBody[]) {
 			expect(isMutatingRequest(body)).toBe(true);
 		}

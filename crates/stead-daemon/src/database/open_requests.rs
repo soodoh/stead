@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use stead_harness::request::{ApprovalOption, Question, RequestId};
 use stead_protocol::Timestamp;
+use stead_protocol::project::ProjectId;
 use stead_protocol::server::Principal;
 use stead_protocol::thread_log::{DeviceId, ItemId, ItemKind, ThreadId};
 
@@ -100,6 +101,13 @@ pub enum RequestPayload {
         /// Prompts to validate answers against.
         questions: Vec<Question>,
     },
+    /// Stead's own per-Project pi trust question (`#451`).
+    ProjectTrust {
+        /// The Project whose pi trust decision is being asked.
+        project_id: ProjectId,
+        /// Prompt definition to validate answers against.
+        questions: Vec<Question>,
+    },
 }
 
 /// An approval request or question, open or settled.
@@ -159,6 +167,100 @@ pub fn record_open(
         json::encode(&RequestStatus::Open)?,
     ])?;
     add_to_needs_you(tx, thread_id, request_id, item_id, now)
+}
+
+/// Records an opened Stead pi project-trust question for `project_id` on `thread_id`, and
+/// publishes its Needs you item.
+pub fn record_project_trust(
+    tx: &mut WriteTx<'_>,
+    thread_id: &ThreadId,
+    request_id: &RequestId,
+    item_id: &ItemId,
+    project_id: &ProjectId,
+    questions: Vec<Question>,
+    now: Timestamp,
+) -> rusqlite::Result<()> {
+    let payload = RequestPayload::ProjectTrust {
+        project_id: project_id.clone(),
+        questions,
+    };
+    tx.prepare_cached(
+        "INSERT INTO open_requests (thread_id, request_id, item_id, payload, status)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (thread_id, request_id) DO UPDATE
+         SET item_id = excluded.item_id, payload = excluded.payload, status = excluded.status,
+             resolved_by = NULL",
+    )?
+    .execute(params![
+        thread_id.as_str(),
+        request_id.as_str(),
+        item_id.as_str(),
+        json::encode(&payload)?,
+        json::encode(&RequestStatus::Open)?,
+    ])?;
+    add_to_needs_you(tx, thread_id, request_id, item_id, now)
+}
+
+/// Every currently open pi project-trust question for `project_id`.
+pub fn open_project_trust_for_project(
+    connection: &Connection,
+    project_id: &ProjectId,
+) -> rusqlite::Result<Vec<(ThreadId, StoredRequest)>> {
+    connection
+        .prepare_cached(
+            "SELECT thread_id, request_id, item_id, payload, status, resolved_by
+             FROM open_requests
+             WHERE status = ?1
+               AND payload ->> '$.type' = 'project_trust'
+               AND payload ->> '$.project_id' = ?2",
+        )?
+        .query_map(
+            params![json::encode(&RequestStatus::Open)?, project_id.as_str()],
+            |row| {
+                Ok((
+                    ThreadId::new(row.get::<_, String>(0)?),
+                    StoredRequest {
+                        request_id: RequestId::new(row.get::<_, String>(1)?),
+                        item_id: ItemId::new(row.get::<_, String>(2)?),
+                        payload: json::get(row, 3)?,
+                        status: json::get(row, 4)?,
+                        resolved_by: json::get_optional(row, 5)?,
+                    },
+                ))
+            },
+        )?
+        .collect()
+}
+
+/// Every currently open pi project-trust question on `thread_id`, paired with its Project id.
+pub fn open_project_trust_on_thread(
+    connection: &Connection,
+    thread_id: &ThreadId,
+) -> rusqlite::Result<Vec<(ProjectId, StoredRequest)>> {
+    connection
+        .prepare_cached(
+            "SELECT payload ->> '$.project_id', request_id, item_id, payload, status, resolved_by
+             FROM open_requests
+             WHERE thread_id = ?1
+               AND status = ?2
+               AND payload ->> '$.type' = 'project_trust'",
+        )?
+        .query_map(
+            params![thread_id.as_str(), json::encode(&RequestStatus::Open)?],
+            |row| {
+                Ok((
+                    ProjectId::new(row.get::<_, String>(0)?),
+                    StoredRequest {
+                        request_id: RequestId::new(row.get::<_, String>(1)?),
+                        item_id: ItemId::new(row.get::<_, String>(2)?),
+                        payload: json::get(row, 3)?,
+                        status: json::get(row, 4)?,
+                        resolved_by: json::get_optional(row, 5)?,
+                    },
+                ))
+            },
+        )?
+        .collect()
 }
 
 /// Gives every open request that has no Needs you item one, which a database from before Needs

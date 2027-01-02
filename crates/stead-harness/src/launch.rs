@@ -156,6 +156,11 @@ pub struct HeadlessLaunchRequest {
     /// Stead's fixed instructions text to add to the Harness's own prompt, when enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Whether the owner trusts project-level Harness configuration files in `cwd` (such as pi's
+    /// `.pi/` and `.agents/skills`). `Some(true)` passes `--approve`, `Some(false)` passes
+    /// `--no-approve`, and `None` leaves project trust unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_trust: Option<bool>,
     /// What the Harness profile sets.
     #[serde(flatten)]
     pub profile: LaunchProfile,
@@ -200,6 +205,7 @@ impl HeadlessLaunchRequest {
             state_dir: None,
             mcp_server: None,
             instructions: None,
+            project_trust: None,
             profile: LaunchProfile::default(),
         }
     }
@@ -256,6 +262,13 @@ impl HeadlessLaunchRequest {
     #[must_use]
     pub fn with_instructions(mut self, instructions: impl Into<String>) -> Self {
         self.instructions = Some(instructions.into());
+        self
+    }
+
+    /// Sets whether the owner trusts project-level Harness configuration files in `cwd`.
+    #[must_use]
+    pub fn with_project_trust(mut self, trusted: bool) -> Self {
+        self.project_trust = Some(trusted);
         self
     }
 

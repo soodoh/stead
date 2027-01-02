@@ -30,7 +30,7 @@ pub use config::{ConfigAction, ConfigArgs};
 use link::{Failure, Link};
 pub use migrate::{MIGRATION_HARNESSES, MigrateArgs};
 pub use needs::NeedsCommand;
-pub use project::{ProjectCommand, ProjectTarget};
+pub use project::{ProjectCommand, ProjectTarget, ProjectTrustArg};
 pub use secret::SecretCommand;
 pub use service::ServiceCommand;
 use stead_protocol::Ulid;
@@ -163,7 +163,7 @@ pub enum Command {
     /// Open, list, restart and close the Terminals that the user sees in a Thread.
     #[command(subcommand)]
     Terminal(TerminalCommand),
-    /// Manage Projects: list, add, clone, rename, move, remove and delete.
+    /// Manage Projects: list, add, clone, rename, move, remove, delete and trust.
     #[command(subcommand)]
     Project(ProjectCommand),
     /// List and answer Needs you items.
