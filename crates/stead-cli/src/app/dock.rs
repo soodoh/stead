@@ -358,6 +358,7 @@ pub(crate) struct UsageLimitBanner<'a> {
     pub(crate) resets_at: Option<Timestamp>,
     pub(crate) resume: Option<UsageLimitResume>,
     pub(crate) error: Option<&'a str>,
+    pub(crate) pending: ProfilePendingBanner<'a>,
 }
 
 impl UsageLimitBanner<'_> {
@@ -367,6 +368,7 @@ impl UsageLimitBanner<'_> {
             actions.push(BannerAction::ResumeAtReset);
         }
         actions.push(BannerAction::SwitchProfile);
+        actions.extend(self.pending.actions());
         actions
     }
 
@@ -401,15 +403,19 @@ impl SetupFailedBanner<'_> {
 pub(crate) struct InterruptedBanner<'a> {
     pub(crate) reason: Option<InterruptReason>,
     pub(crate) error: Option<&'a str>,
+    pub(crate) pending: ProfilePendingBanner<'a>,
 }
 
 impl InterruptedBanner<'_> {
     pub(crate) fn actions(&self) -> Vec<BannerAction> {
-        vec![BannerAction::ContinueInterrupted]
+        let mut actions = vec![BannerAction::ContinueInterrupted];
+        actions.extend(self.pending.actions());
+        actions
     }
 }
 
-/// What of the Harness profile waits for the Thread's Background work.
+/// What of the Harness profile waits for the Thread's Background work. It has a banner of its
+/// own, or else a part in the one that shows.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ProfilePendingBanner<'a> {
     /// Changed settings of the profile that it runs with.
@@ -419,6 +425,15 @@ pub(crate) struct ProfilePendingBanner<'a> {
 }
 
 impl ProfilePendingBanner<'_> {
+    /// What another banner says of it.
+    pub(crate) fn note(&self) -> Option<&'static str> {
+        match (self.settings, self.switch_to) {
+            (true, _) => Some("Changed profile settings are waiting."),
+            (false, Some(_)) => Some("A profile switch is waiting."),
+            (false, None) => None,
+        }
+    }
+
     pub(crate) fn actions(&self) -> Vec<BannerAction> {
         let apply = self.settings.then_some(BannerAction::ApplyProfileSettings);
         let cancel = self.switch_to.map(|_| BannerAction::CancelProfileSwitch);
@@ -805,6 +820,10 @@ impl<'a> ViewState<'a> {
 
         let record = self.index.thread(thread_id)?;
         let error = self.dock.banner_errors.get(thread_id).map(String::as_str);
+        let pending = ProfilePendingBanner {
+            settings: record.pending_profile_settings,
+            switch_to: record.pending_profile_switch.as_deref(),
+        };
         match record.state {
             Activity::SetupFailed => Some(Docked::SetupFailed(SetupFailedBanner { error })),
             Activity::WaitingForReset => {
@@ -820,6 +839,7 @@ impl<'a> ViewState<'a> {
                     resets_at: record.resets_at,
                     resume,
                     error,
+                    pending,
                 }))
             }
             Activity::Interrupted if self.status == ThreadStatus::Idle => {
@@ -834,15 +854,15 @@ impl<'a> ViewState<'a> {
                         _ => None,
                     }
                 });
-                Some(Docked::Interrupted(InterruptedBanner { reason, error }))
+                Some(Docked::Interrupted(InterruptedBanner {
+                    reason,
+                    error,
+                    pending,
+                }))
             }
             _ => {
-                let banner = ProfilePendingBanner {
-                    settings: record.pending_profile_settings,
-                    switch_to: record.pending_profile_switch.as_deref(),
-                };
-                let waits = !banner.actions().is_empty();
-                waits.then_some(Docked::ProfilePending(banner))
+                let waits = !pending.actions().is_empty();
+                waits.then_some(Docked::ProfilePending(pending))
             }
         }
     }

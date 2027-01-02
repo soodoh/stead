@@ -166,6 +166,11 @@ impl ThreadRecord {
         }
     }
 
+    /// Whether the live capabilities name this one.
+    pub(crate) fn lists_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|it| it == capability)
+    }
+
     /// Whether it has unsent text or Attachments, or no message yet.
     pub(crate) fn is_draft(&self) -> bool {
         self.empty || self.has_unsent_text()

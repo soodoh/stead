@@ -56,7 +56,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::app::{
     CONVERSATION, CancelStep, ConnectionState, CopySource, Find, Focus, Hit, Mode, NEEDS_NEWER,
-    ThreadStatus, ViewState, running_count, running_summary,
+    ThreadStatus, ViewState, running_note, running_summary,
 };
 use crate::config::{IndicatorPosition, View};
 use crate::geometry::{Direction, Geometry, Neighbour, Pane, PlacedPane};
@@ -883,7 +883,7 @@ fn status_words(view: &ViewState<'_>) -> (String, Option<String>) {
     let record = view.open_thread_record();
     let running = record
         .filter(|_| view.status == ThreadStatus::Idle)
-        .and_then(|(_, record)| running_count(record));
+        .and_then(|(_, record)| running_note(record));
     (status, running)
 }
 

@@ -22,7 +22,7 @@ pub(super) type ComposerKey = (ThreadId, ItemId);
 
 /// What the Harness's live capabilities let the user do with a running Subagent, by their names in
 /// `stead-harness`.
-const STOP: &str = "stop_subagent";
+pub(super) const STOP: &str = "stop_subagent";
 const BACKGROUND: &str = "background_subagent";
 const STEER: &str = "steer_subagent";
 

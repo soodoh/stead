@@ -68,11 +68,12 @@ impl List {
         let mut lines = Vec::new();
         let mut selected_line = 0;
         for (at, entry) in entries.iter().enumerate() {
-            if at == selected {
+            let is_selected = selected == Some(at);
+            if is_selected {
                 selected_line = lines.len();
             }
-            lines.push((row(view, entry, at == selected, room), Some(at)));
-            if list.expanded.as_ref() == Some(&entry.key) {
+            lines.push((row(view, entry, is_selected, room), Some(at)));
+            if list.expanded.as_ref().is_some_and(|key| entry.is(key)) {
                 let indent = " ".repeat(2 + KIND_WIDTH);
                 let width = room.saturating_sub(indent.width() + 1).max(1);
                 for part in wrap(&one_line(&entry.description), width) {
@@ -93,8 +94,8 @@ impl List {
         let first = (selected_line + 1).saturating_sub(height.max(1));
         let mut lines: Vec<_> = lines.into_iter().skip(first).take(height).collect();
         lines.extend(note.map(|note| (note, None)));
-        let can_stop = entries
-            .get(selected)
+        let can_stop = selected
+            .and_then(|at| entries.get(at))
             .is_some_and(|entry| view.stop_request(entry).is_some());
         Self {
             outer,

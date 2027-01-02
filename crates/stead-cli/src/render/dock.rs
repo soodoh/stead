@@ -533,7 +533,7 @@ fn build_usage_limit_lines(
     build_banner_lines(
         "Usage limit",
         USAGE_LIMIT_COLOR,
-        &status_text,
+        &with_note(status_text, &banner.pending),
         banner.error,
         &banner.actions(),
         width,
@@ -571,12 +571,20 @@ fn build_interrupted_lines(
     build_banner_lines(
         "Turn interrupted",
         INTERRUPTED_COLOR,
-        msg,
+        &with_note(msg.to_owned(), &banner.pending),
         banner.error,
         &banner.actions(),
         width,
         max_height,
     )
+}
+
+/// A banner's text, with what it says of a profile change that waits.
+fn with_note(text: String, pending: &ProfilePendingBanner<'_>) -> String {
+    match pending.note() {
+        Some(note) => format!("{text} {note}"),
+        None => text,
+    }
 }
 
 fn build_profile_pending_lines(

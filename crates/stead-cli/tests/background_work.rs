@@ -10,7 +10,7 @@ use common::open_thread::{
     CWD, Log, THREAD, a_thread, asked, assert_hides, assert_shows, click_on, completed, control,
     create, is_snapshot, read, set_status, started, text, type_text, user,
 };
-use ratatui::crossterm::event::KeyCode;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 use stead_client::ClientEvent;
 use stead_protocol::harness::{HarnessBinary, HarnessInfo, HarnessProfileInfo};
@@ -852,4 +852,108 @@ fn archiving_by_hand_lists_the_work_that_will_stop_with_the_terminal_warning() {
     assert_shows(&driver, "1 Terminal program is running.");
     assert_shows(&driver, "Archiving stops its Terminals and running work.");
     assert_app_snapshots!(driver, "archive_warning");
+}
+
+#[test]
+fn x_never_stops_another_entry_than_the_one_that_was_selected() {
+    let steady = a_steady(json!({ "background_work": two_running() }));
+    let mut driver = open(&steady);
+    open_list(&mut driver);
+    driver.key(KeyCode::Down);
+
+    // The selected monitor ends before `x` reaches it.
+    put_thread(
+        &steady,
+        json!({ "background_work": reported(&[command("bash_1", "npm run dev")]) }),
+    );
+    driver.wait_for(|event| matches!(event, ClientEvent::EnvironmentIndexChange { .. }));
+    assert_hides(&driver, "x stops");
+    driver.key(KeyCode::Char('x'));
+
+    assert_shows(&driver, "That one is no longer running");
+    assert_eq!(
+        asked(&steady)
+            .iter()
+            .filter(|body| matches!(body, RequestBody::BackgroundWorkStop { .. }))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn apply_now_shows_beside_continue_after_an_interrupted_turn() {
+    let steady = a_steady(json!({
+        "state": "interrupted",
+        "background_work": two_running(),
+        "pending_profile_settings": true,
+    }));
+    let driver = open(&steady);
+
+    assert_shows(&driver, "Turn interrupted");
+    assert_shows(&driver, "Changed profile settings are waiting.");
+    assert_shows(&driver, "[1] Continue");
+    assert_shows(&driver, "[2] Apply now");
+}
+
+#[test]
+fn stop_works_wherever_the_status_line_counts_what_runs() {
+    let steady = a_steady(json!({
+        "state": "waiting_for_reset",
+        "background_work": two_running(),
+    }));
+    let mut driver = open(&steady);
+    assert_shows(&driver, "connected · idle · 2 running");
+
+    driver.key(control('c'));
+    driver.key(control('c'));
+    wait_for_result(&mut driver, ResponseBody::ThreadStopRequested);
+
+    assert!(asked(&steady).contains(&stop_all()), "{:?}", asked(&steady));
+    assert_shows(
+        &driver,
+        "Stopping the Background work and the scheduled resume",
+    );
+}
+
+#[test]
+fn a_subagent_that_the_harness_gives_no_start_for_runs_from_its_item() {
+    // Started five seconds before the test's now.
+    let id = "01MAKYR3KR0000000000000000";
+    let steady = a_steady(json!({
+        "background_work": reported(&[
+            json!({ "id": "task_1", "kind": "subagent", "description": "Review the parser" }),
+        ]),
+    }));
+    let mut log = Log::new(&steady);
+    log.append([create(
+        id,
+        json!({
+            "type": "subagent_started",
+            "subagent_id": "sub1",
+            "description": "Review the parser",
+            "harness_ids": [],
+            "status": "in_progress",
+        }),
+    )]);
+    let mut driver = open(&steady);
+
+    open_list(&mut driver);
+
+    assert_shows(&driver, "Review the parser");
+    assert_shows(&driver, " 5s ");
+}
+
+#[test]
+fn interrupting_for_a_message_also_says_what_ends_with_the_turn() {
+    let capabilities = ["interrupt", "stop_ends_background_work"];
+    let steady = a_steady(json!({ "state": "working", "capabilities": capabilities }));
+    let mut log = Log::new(&steady);
+    log.append([started()]);
+    let mut driver = open(&steady);
+
+    // `A-Enter` sends the other way, which interrupts where the Harness can't steer.
+    driver.paste("stop that");
+    driver.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+
+    assert_shows(&driver, "its Background work ends with it");
 }

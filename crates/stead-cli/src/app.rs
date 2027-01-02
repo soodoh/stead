@@ -138,7 +138,7 @@ pub(crate) use popup::{
 pub(crate) use quit::CancelStep;
 use resize::{BorderDrag, resize_of};
 pub(crate) use running_work::{
-    RunningWork, WorkList, WorkQuestion, idle_running, running_count, summary as running_summary,
+    RunningWork, WorkList, WorkQuestion, idle_running, running_note, summary as running_summary,
 };
 pub use settings::SettingsTab;
 pub(crate) use settings::{Cell, Field, Form, Input, Settings};
@@ -1240,6 +1240,7 @@ impl App {
             AppInput::Palette(palette) => self.palette(palette).into_iter().collect(),
             AppInput::Tick(now) => self.tick(now),
         };
+        self.say_what_interrupting_ends(&effects);
         self.check_quit_question();
         merge_terminal_effects(&mut effects, self.sync_terminals());
         effects.extend(self.sync_settings());
@@ -3510,15 +3511,13 @@ impl App {
     }
 
     /// The request that interrupts the open Thread's Turn, if one is running or due.
-    fn interrupt(&mut self) -> Option<Effect> {
-        if self.status() != ThreadStatus::Working {
-            return None;
-        }
-        let thread_id = self.thread.as_ref()?.id.clone();
-        if self.view().stop_ends_background_work() {
-            self.inform("Interrupting: its Background work ends with it".to_owned());
-        }
-        Some(Effect::Request(RequestBody::ThreadInterrupt { thread_id }))
+    fn interrupt(&self) -> Option<Effect> {
+        let thread = self.thread.as_ref()?;
+        (self.status() == ThreadStatus::Working).then(|| {
+            Effect::Request(RequestBody::ThreadInterrupt {
+                thread_id: thread.id.clone(),
+            })
+        })
     }
 
     fn status(&self) -> ThreadStatus {

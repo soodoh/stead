@@ -38,7 +38,7 @@ impl ViewState<'_> {
             && !(self.composer.text().is_empty() && self.composer.attachments().is_empty())
         {
             CancelStep::ClearComposer
-        } else if self.stoppable_work().is_some() {
+        } else if self.thread_to_stop().is_some() {
             CancelStep::StopBackgroundWork
         } else {
             CancelStep::Quit

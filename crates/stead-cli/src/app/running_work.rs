@@ -13,15 +13,16 @@ use stead_protocol::thread_log::{Item, ItemId, ItemKind, SubagentId, ThreadId};
 
 use super::index::{Activity, ThreadRecord};
 use super::popup::Popup;
+use super::subagent_view::STOP as STOP_SUBAGENT;
 use super::{App, Effect, Focus, ThreadStatus, ViewState};
 use crate::render::folding::{BlockId, Level, has_ended};
 use crate::text::{counted, created_at, duration, one_line};
 
 /// What the Harness's live capabilities let the user stop, by their names in `stead-harness`.
 const STOP_WORK: &str = "stop_background_work";
-const STOP_SUBAGENT: &str = "stop_subagent";
 const STOP_ENDS_WORK: &str = "stop_ends_background_work";
 const FRESH_SESSION: &str = "fresh_session";
+const STEER: &str = "steer";
 
 /// The Background work that the Harness reports. None is also what one says that doesn't report it,
 /// so it never means that nothing is running.
@@ -32,8 +33,8 @@ pub(crate) fn reported(record: &ThreadRecord) -> &[BackgroundWork] {
     }
 }
 
-/// How much Background work runs, as it follows "idle": "2 running".
-pub(crate) fn running_count(record: &ThreadRecord) -> Option<String> {
+/// What says how much Background work runs, as it follows "idle": "2 running".
+pub(crate) fn running_note(record: &ThreadRecord) -> Option<String> {
     let count = reported(record).len();
     (count > 0).then(|| format!("{count} running"))
 }
@@ -46,10 +47,10 @@ fn is_at_rest(activity: Activity) -> bool {
 
 /// What follows the state of an idle Thread wherever that shows, while Background work runs for it.
 pub(crate) fn idle_running(activity: Activity, record: &ThreadRecord) -> Option<String> {
-    running_count(record).filter(|_| is_at_rest(activity))
+    running_note(record).filter(|_| is_at_rest(activity))
 }
 
-/// Which entry of the list it is: the Subagent's own, or else the Background work's.
+/// Which entry of the list it is: its Background work, or else the Subagent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WorkKey {
     Subagent(SubagentId),
@@ -70,22 +71,33 @@ pub(crate) struct RunningWork {
     subagent: Option<(SubagentId, ItemId)>,
 }
 
+impl RunningWork {
+    /// Whether `key` names this entry. Either of its names does, since the two reports of a
+    /// Subagent can arrive one after the other.
+    pub(crate) fn is(&self, key: &WorkKey) -> bool {
+        match key {
+            WorkKey::Subagent(id) => self.subagent.as_ref().is_some_and(|(it, _)| it == id),
+            WorkKey::Background(id) => self.work.as_ref() == Some(id),
+        }
+    }
+}
+
 /// The list of what runs for a Thread, while it is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkList {
     thread_id: ThreadId,
-    /// The entry that the user moved to, or else the first one is selected.
+    /// The entry that is selected. It stays that one while the list changes, and none is once it
+    /// has ended, so that no key acts on another in its place.
     selected: Option<WorkKey>,
     /// The entry that shows its whole description.
     pub(crate) expanded: Option<WorkKey>,
 }
 
 impl WorkList {
-    /// The place of the selected entry among `entries`.
-    pub(crate) fn selected_in(&self, entries: &[RunningWork]) -> usize {
-        let selected = self.selected.as_ref();
-        let at = selected.and_then(|key| entries.iter().position(|entry| entry.key == *key));
-        at.unwrap_or(0)
+    /// The place of the selected entry among `entries`, if it is still there.
+    pub(crate) fn selected_in(&self, entries: &[RunningWork]) -> Option<usize> {
+        let selected = self.selected.as_ref()?;
+        entries.iter().position(|entry| entry.is(selected))
     }
 }
 
@@ -101,12 +113,13 @@ pub(crate) struct WorkQuestion {
     pub(crate) at: usize,
 }
 
-/// What can be asked instead of `refused`, which would have stopped Background work.
-fn choices_for(
+/// The question to ask where `refused` would have stopped this Background work.
+fn question_for(
     refused: &RequestBody,
     record: &ThreadRecord,
-) -> Option<(&'static str, ThreadId, Vec<(&'static str, RequestBody)>)> {
-    match refused {
+    work: &[BackgroundWork],
+) -> Option<WorkQuestion> {
+    let (title, thread_id, choices) = match refused {
         RequestBody::ThreadSetOptions {
             thread_id, options, ..
         } => {
@@ -122,22 +135,29 @@ fn choices_for(
                     switch(ProfileSwitchTiming::WhenFinished),
                 ),
             ];
-            Some(("Switch the Harness profile?", thread_id.clone(), choices))
+            ("Switch the Harness profile?", thread_id, choices)
         }
         RequestBody::ThreadFreshSession { thread_id, .. } => {
-            let fresh = |work| RequestBody::ThreadFreshSession {
+            let fresh = |choice| RequestBody::ThreadFreshSession {
                 thread_id: thread_id.clone(),
-                on_background_work: Some(work),
+                on_background_work: Some(choice),
             };
             let mut choices = vec![("Stop the work", fresh(FreshSessionBackgroundWork::Stop))];
             // Keeping it takes the Harness's own command.
-            if record.capabilities.iter().any(|it| it == FRESH_SESSION) {
+            if record.lists_capability(FRESH_SESSION) {
                 choices.push(("Keep it running", fresh(FreshSessionBackgroundWork::Keep)));
             }
-            Some(("Start a Fresh session?", thread_id.clone(), choices))
+            ("Start a Fresh session?", thread_id, choices)
         }
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(WorkQuestion {
+        thread_id: thread_id.clone(),
+        title,
+        work: work.to_vec(),
+        choices,
+        at: 0,
+    })
 }
 
 /// How many there are of each kind, such as "2 agents running" or "1 agent, 1 command running".
@@ -182,8 +202,8 @@ fn running(record: &ThreadRecord, items: &[Item]) -> Vec<RunningWork> {
     let mut entries: Vec<_> = reported(record)
         .iter()
         .map(|work| {
-            // A Harness may name a Subagent differently in its two reports, and then only what it
-            // does says which one it is.
+            // Steady names a Claude Subagent by the call that started it, and its Background work
+            // by Claude's task id, and then only the description ties the two together.
             let is_subagent = work.kind == BackgroundWorkKind::Subagent;
             let at = is_subagent.then_some(()).and_then(|()| {
                 let named = subagents.iter().position(|(_, _, _, ids)| {
@@ -195,16 +215,14 @@ fn running(record: &ThreadRecord, items: &[Item]) -> Vec<RunningWork> {
                 })
             });
             let subagent = at.map(|at| subagents.remove(at));
+            let item_started = subagent.and_then(|(item, ..)| started(&item.id));
             let subagent = subagent.map(|(item, id, ..)| (id.clone(), item.id.clone()));
-            let key = match &subagent {
-                Some((id, _)) => WorkKey::Subagent(id.clone()),
-                None => WorkKey::Background(work.id.clone()),
-            };
+            let reported_start = work.started_at.map(|at| at.unix_millis());
             RunningWork {
-                key,
+                key: WorkKey::Background(work.id.clone()),
                 kind: work.kind,
                 description: work.description.clone(),
-                started_at: work.started_at.map(|at| at.unix_millis()),
+                started_at: reported_start.or(item_started),
                 work: Some(work.id.clone()),
                 subagent,
             }
@@ -240,17 +258,16 @@ impl ViewState<'_> {
         })
     }
 
-    /// The open Thread, if it is idle with Background work that Stop would end and none of that
-    /// has been asked for yet.
-    pub(crate) fn stoppable_work(&self) -> Option<&ThreadId> {
+    /// The open Thread, if the status line says that it is idle and counts Background work,
+    /// which Stop would end, and that hasn't been asked for yet.
+    pub(crate) fn thread_to_stop(&self) -> Option<&ThreadId> {
         let (thread_id, record) = self.open_thread_record()?;
         let is_asked = self.unanswered.values().any(
             |body| matches!(body, RequestBody::ThreadStop { thread_id: it } if it == thread_id),
         );
         // On a terminal Tab, nothing says what would stop.
-        let is_idle = self.status == ThreadStatus::Idle && is_at_rest(record.state);
-        let is_shown = self.tab_id().is_none();
-        (is_idle && is_shown && !is_asked && !reported(record).is_empty()).then_some(thread_id)
+        let is_idle = self.status == ThreadStatus::Idle && self.tab_id().is_none();
+        (is_idle && !is_asked && !reported(record).is_empty()).then_some(thread_id)
     }
 
     /// Whether the running times in the open list show differently from `now` on.
@@ -269,13 +286,13 @@ impl ViewState<'_> {
     /// Whether stopping a running Turn of the open Thread's also ends its Background work.
     pub(crate) fn stop_ends_background_work(&self) -> bool {
         let record = self.open_thread_record();
-        record.is_some_and(|(_, record)| record.capabilities.iter().any(|it| it == STOP_ENDS_WORK))
+        record.is_some_and(|(_, record)| record.lists_capability(STOP_ENDS_WORK))
     }
 
     /// What asks Steady to stop `entry`, if the live capabilities allow it.
     pub(crate) fn stop_request(&self, entry: &RunningWork) -> Option<RequestBody> {
         let (thread_id, record) = self.open_thread_record()?;
-        let can = |capability: &str| record.capabilities.iter().any(|it| it == capability);
+        let can = |capability| record.lists_capability(capability);
         let thread_id = thread_id.clone();
         match (&entry.work, &entry.subagent) {
             (Some(work_id), _) if can(STOP_WORK) => Some(RequestBody::BackgroundWorkStop {
@@ -298,7 +315,8 @@ impl App {
             return;
         };
         let view = self.view();
-        if view.running_work().is_empty() {
+        let entries = view.running_work();
+        let Some(first) = entries.first().map(|entry| entry.key.clone()) else {
             let is_reported = view.open_thread_record().is_some_and(|(_, record)| {
                 matches!(
                     record.background_work,
@@ -315,10 +333,10 @@ impl App {
                 .to_owned(),
             );
             return;
-        }
+        };
         self.open_popup(Popup::RunningWork(WorkList {
             thread_id,
-            selected: None,
+            selected: Some(first),
             expanded: None,
         }));
     }
@@ -332,23 +350,14 @@ impl App {
         // The Thread options are where a switch is asked from.
         let is_free = matches!(self.popup, None | Some(Popup::ThreadOptions(_)));
         let view = self.view();
-        let asked = view.open_thread_record().and_then(|(open, record)| {
-            let asked = choices_for(body, record)?;
-            (asked.1 == *open).then_some(asked)
+        let question = view.open_thread_record().and_then(|(open, record)| {
+            let question = question_for(body, record, background_work)?;
+            (question.thread_id == *open).then_some(question)
         });
-        let Some((title, thread_id, choices)) = asked else {
+        let Some(question) = question.filter(|_| is_free && !self.is_covered()) else {
             return false;
         };
-        if !is_free || self.is_covered() {
-            return false;
-        }
-        self.open_popup(Popup::WorkQuestion(Box::new(WorkQuestion {
-            thread_id,
-            title,
-            work: background_work.clone(),
-            choices,
-            at: 0,
-        })));
+        self.open_popup(Popup::WorkQuestion(Box::new(question)));
         true
     }
 
@@ -385,8 +394,8 @@ impl App {
             return None;
         }
         let mut entries = self.view().running_work();
-        let at = list.selected_in(&entries);
-        (at < entries.len()).then(|| entries.swap_remove(at))
+        let at = list.selected_in(&entries)?;
+        Some(entries.swap_remove(at))
     }
 
     /// Selects the entry that is this many places further down the list.
@@ -396,10 +405,12 @@ impl App {
             return;
         };
         let last = entries.len().saturating_sub(1);
-        let at = list
-            .selected_in(&entries)
-            .saturating_add_signed(by)
-            .min(last);
+        // With the selected one gone, a move starts over at the end it comes from.
+        let at = match list.selected_in(&entries) {
+            Some(at) => at.saturating_add_signed(by).min(last),
+            None if by > 0 => 0,
+            None => last,
+        };
         list.selected = entries.get(at).map(|entry| entry.key.clone());
     }
 
@@ -416,11 +427,11 @@ impl App {
     /// `Enter`: a Subagent opens in its View, and anything else shows all of what it is.
     pub(super) fn open_work(&mut self) {
         let Some(entry) = self.selected_work() else {
-            return self.close_popup();
+            return self.say_work_has_ended();
         };
         let Some((_, item)) = entry.subagent else {
             if let Some(Popup::RunningWork(list)) = &mut self.popup {
-                let is_open = list.expanded.as_ref() == Some(&entry.key);
+                let is_open = list.expanded.as_ref().is_some_and(|key| entry.is(key));
                 list.expanded = (!is_open).then_some(entry.key);
             }
             return;
@@ -441,14 +452,48 @@ impl App {
 
     /// Ends everything that an idle Thread still runs.
     pub(super) fn stop_all_work(&mut self) -> Option<Effect> {
-        let thread_id = self.view().stoppable_work()?.clone();
-        self.inform("Stopping the Background work".to_owned());
+        let thread_id = self.view().thread_to_stop()?.clone();
+        let record = self.index.thread(&thread_id);
+        // Stop also cancels the resume that a usage limit waits for.
+        let waits = record.is_some_and(|record| record.state == Activity::WaitingForReset);
+        let told = if waits {
+            "Stopping the Background work and the scheduled resume"
+        } else {
+            "Stopping the Background work"
+        };
+        self.inform(told.to_owned());
         Some(Effect::Request(RequestBody::ThreadStop { thread_id }))
+    }
+
+    fn say_work_has_ended(&mut self) {
+        self.inform("That one is no longer running".to_owned());
+    }
+
+    /// Says what else ends where `effects` interrupt the open Thread's Turn.
+    pub(super) fn say_what_interrupting_ends(&mut self, effects: &[Effect]) {
+        let view = self.view();
+        if view.status != ThreadStatus::Working || !view.stop_ends_background_work() {
+            return;
+        }
+        let record = view.open_thread_record();
+        let steers = record.is_some_and(|(_, record)| record.lists_capability(STEER));
+        let interrupts = effects.iter().any(|effect| match effect {
+            Effect::Request(
+                RequestBody::ThreadInterrupt { .. } | RequestBody::ThreadInterruptAndSend { .. },
+            ) => true,
+            // It steers where the Harness can.
+            Effect::Request(RequestBody::ThreadQueueSendNow { .. }) => !steers,
+            _ => false,
+        });
+        if interrupts {
+            self.inform("Interrupting: its Background work ends with it".to_owned());
+        }
     }
 
     /// `x`: stops the selected entry, where the live capabilities allow it.
     pub(super) fn stop_work(&mut self) -> Vec<Effect> {
         let Some(entry) = self.selected_work() else {
+            self.say_work_has_ended();
             return Vec::new();
         };
         let Some(body) = self.view().stop_request(&entry) else {
