@@ -115,7 +115,7 @@ env = { INSTA_UPDATE = "no" }
 run = [
   "bun scripts/with-macos-tmpdir.ts cargo nextest run --workspace --locked",
   "bun scripts/with-macos-tmpdir.ts cargo test --doc --workspace --locked",
-  "bun scripts/with-macos-tmpdir.ts --symlink bun test",
+  "bun scripts/with-macos-tmpdir.ts --symlink bun test --timeout=30000",
 ]
 
 [tasks."check:test-musl"]

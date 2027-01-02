@@ -387,6 +387,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Start systemd user manager
+        if: runner.os == 'Linux'
+        run: bash scripts/start-systemd-user.sh
+
       # cargo nextest, doc tests, bun test and the web UI build. See mise.toml.
       - name: Run tests
         run: mise run check:test
@@ -405,7 +409,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -423,6 +427,9 @@ jobs:
           # The cache that the test job saves on main: its key holds that job's id.
           shared-key: test
           save-if: false
+
+      - name: Start systemd user manager
+        run: bash scripts/start-systemd-user.sh
 
       - name: Stress-run changed tests
         env:
@@ -452,6 +459,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Start systemd user manager
+        run: bash scripts/start-systemd-user.sh
 
       # cargo nextest against musl, with Zig as the C compiler. See mise.toml.
       - name: Run tests

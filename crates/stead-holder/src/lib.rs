@@ -7,6 +7,8 @@
 //!   holder over its socket, and their framing. It is versioned apart from the spool.
 //! - [`pipe`] runs the detached holder process. A pipe holder owns a headless child's stdio
 //!   pipes. A PTY holder owns a Terminal's PTY, and feeds a `stead-vt` emulator.
+//! - [`scope`] places a detached holder into a transient systemd user scope on Linux, with
+//!   a `setsid` fallback elsewhere or when a user manager is unavailable.
 //! - [`client`] is the public holder client for spawning, reconnecting to, reading from,
 //!   acknowledging, writing input to, and signaling a holder, for attaching to and resizing a
 //!   PTY holder's Terminal, and the link shims' client, whose frames the holder relays to
@@ -23,6 +25,7 @@ pub mod pipe;
 mod process;
 pub mod protocol;
 mod pty;
+pub mod scope;
 pub mod spool;
 mod state;
 
