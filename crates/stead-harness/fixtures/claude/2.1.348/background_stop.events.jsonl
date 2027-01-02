@@ -14,7 +14,7 @@
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000033"},"type":"assistant_message_finished","message_id":"msg_0002"}
 {"type":"context_usage","used_tokens":4950}
 {"type":"context_usage","used_tokens":4950,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":4709,"cache_write_tokens":4945,"output_tokens":103,"model":"claude-haiku-5-5","cost":{"nanos":717115,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":4709,"cache_write_tokens":4945,"output_tokens":103,"model":"claude-haiku-5-5","cost":{"nanos":717115,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"background_work_changed","report":{"type":"reported","entries":[]}}
 {"type":"turn_started"}
@@ -72,7 +72,7 @@
 {"type":"assistant_text_delta","message_id":"msg_0004","delta":"started"}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000174"},"type":"assistant_message_finished","message_id":"msg_0004"}
 {"type":"context_usage","used_tokens":6235,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":10386,"cache_write_tokens":1285,"output_tokens":445,"model":"claude-haiku-5-5","cost":{"nanos":487385,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":10386,"cache_write_tokens":1285,"output_tokens":445,"model":"claude-haiku-5-5","cost":{"nanos":487385,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}
 {"type":"subagent_finished","subagent":"toolu_0002","outcome":{"type":"stopped"}}
 {"type":"background_work_changed","report":{"type":"reported","entries":[]}}
@@ -105,5 +105,5 @@
 {"type":"assistant_text_delta","message_id":"msg_0005","delta":" also stopped."}
 {"anchor":{"kind":"claude_uuid","value":"00000000-0000-4000-8000-000000000228"},"type":"assistant_message_finished","message_id":"msg_0005"}
 {"type":"context_usage","used_tokens":6796,"window_tokens":1000000}
-{"type":"turn_usage","input_tokens":4,"cache_read_tokens":6230,"cache_write_tokens":438,"output_tokens":124,"model":"claude-haiku-5-5","cost":{"nanos":179450,"currency":"USD"}}
+{"type":"turn_usage","input_tokens":4,"cache_read_tokens":6230,"cache_write_tokens":438,"output_tokens":124,"model":"claude-haiku-5-5","cost":{"nanos":179450,"currency":"USD"},"speed":"standard"}
 {"type":"turn_finished","outcome":{"type":"completed"}}

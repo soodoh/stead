@@ -445,7 +445,7 @@ fn a_harness_that_can_change_its_settings_does_so_at_once() {
         .iter()
         .map(String::as_str)
         // The adapter asks for these by itself.
-        .filter(|what| *what != "get_settings")
+        .filter(|what| !matches!(*what, "get_settings" | "list_models"))
         .collect();
     let model = r#"apply_flag_settings {"model":"opus"}"#;
     let effort = r#"apply_flag_settings {"effortLevel":"high"}"#;
