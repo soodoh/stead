@@ -18,7 +18,8 @@ use stead_protocol::CloseReason;
 use stead_protocol::handshake::ClientKind;
 use stead_protocol::request::{Outcome, RequestBody, ResponseBody};
 
-use super::{PATIENCE, end_holder, files_in, next_event, outcome};
+use super::home::files_in;
+use super::{PATIENCE, end_holder, next_event, outcome};
 
 /// `steady serve`'s documented "already running" exit code, pinned here as a contract.
 pub const ALREADY_RUNNING: i32 = 75;

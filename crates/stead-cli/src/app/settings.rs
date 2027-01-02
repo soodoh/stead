@@ -297,6 +297,11 @@ impl Settings {
         })
     }
 
+    /// The version of `config.toml` that is in force, for an edit of it.
+    pub(crate) fn device_revision(&self) -> Revision {
+        self.device.revision
+    }
+
     /// Billing account id for `slug` from `HarnessList`, if loaded and reported.
     pub(crate) fn profile_billing_account(&self, slug: &str) -> Option<&str> {
         self.profile_details(slug)?.1.billing_account.as_deref()

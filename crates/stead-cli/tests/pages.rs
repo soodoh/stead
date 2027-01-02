@@ -638,7 +638,7 @@ fn the_pages_keys_can_be_remapped_and_are_listed() {
     driver.open_page(PageRoute::page(Page::Workflows));
     assert_eq!(hints(&driver), "/ search · F filter · Tab next tab");
     driver.open_page(PageRoute::page(Page::Usage));
-    assert_eq!(hints(&driver), "/ search · Tab next tab");
+    assert_eq!(hints(&driver), "/ search · % show used · Tab next tab");
 }
 
 #[test]

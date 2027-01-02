@@ -1309,6 +1309,9 @@ impl App {
             return true;
         }
         let view = self.view();
+        if view.quota_changes(now) {
+            return true;
+        }
         if let Some(Docked::UsageLimit(banner)) = view.dock()
             && let Some(ts) = banner.shown_timestamp()
         {
@@ -3077,6 +3080,7 @@ impl App {
             Action::SearchPage => self.start_search(),
             Action::FilterPage => self.open_filters(),
             Action::OpenLink => return self.open_link().into_iter().collect(),
+            Action::ToggleUsageShow => return self.toggle_usage_show().into_iter().collect(),
             Action::ToggleUsageUnit => self.toggle_usage_unit(),
             Action::ToggleUsageBreakdown => self.toggle_usage_breakdown(),
             Action::EditInEditor => return self.edit_selected_file(),
