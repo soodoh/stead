@@ -815,6 +815,15 @@ pub enum EventKind {
         /// All of them, which replaces the previous list. Empty means that the model has none.
         options: Vec<ReportedModelOption>,
     },
+    /// The Harness refused a [`SetModelOption`](crate::command::CommandBody::SetModelOption), so
+    /// the Thread goes back to the value in force. One that the Harness only holds back is said
+    /// with [`ReportedModelOption::held_back`] instead. It comes before the
+    /// [`ModelOptionsChanged`](Self::ModelOptionsChanged) that answers the change, and a
+    /// [`Notice`](Self::Notice) says why.
+    ModelOptionRefused {
+        /// The option's id.
+        option: String,
+    },
     /// The slash commands and skills the Harness offers changed.
     CommandsChanged {
         /// All of them, which replaces the previous list.

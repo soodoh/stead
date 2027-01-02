@@ -22,6 +22,9 @@ use crate::event::{
     SubagentScope, ToolCallId, ToolKind, TurnOutcome,
 };
 use crate::launch::McpServerSpec;
+use crate::model_option::{
+    ModelOption, ModelOptionChoice, ModelOptionValue, ReportedModelOption, SPEED_CATEGORY,
+};
 use crate::request::{ApprovalOption, ApprovalOptionKind, OptionId};
 
 /// The version of ACP a process is driven with.
@@ -136,7 +139,7 @@ pub(super) enum OpenInstructions<'a> {
 pub(super) struct Opened {
     /// The id of a new session. An existing one keeps its own.
     pub(super) session_id: Option<String>,
-    pub(super) options: Vec<ConfigOption>,
+    pub(super) options: ConfigOptions,
     /// The mode and all there are, where v1 has them apart from the options.
     pub(super) modes: Option<(String, Vec<String>)>,
     /// The current model and every available model, where a v1 agent has them apart from the
@@ -154,6 +157,7 @@ pub(super) struct ConfigOptionValue {
 }
 
 /// A config option for one of the settings that Stead knows.
+#[derive(Debug)]
 pub(super) struct ConfigOption {
     pub(super) id: String,
     pub(super) setting: Setting,
@@ -223,7 +227,7 @@ pub(super) enum Update {
     /// The tokens of one or more model calls.
     TokenUsage(TokenUsage),
     /// All the config options.
-    Options(Vec<ConfigOption>),
+    Options(ConfigOptions),
     /// The mode, which v1 has apart from the options.
     Mode(String),
     Plan {
@@ -446,9 +450,9 @@ pub(super) fn agent(answer: &Value) -> Result<(Protocol, Agent), String> {
 }
 
 impl Protocol {
-    pub(super) fn initialize(self, request_compaction: bool) -> Outgoing {
+    pub(super) fn initialize(self, is_generic: bool) -> Outgoing {
         match self {
-            Self::V1 => v1::initialize(request_compaction),
+            Self::V1 => v1::initialize(is_generic),
             Self::V2 => v2::initialize(),
         }
     }
@@ -495,10 +499,32 @@ impl Protocol {
         }
     }
 
-    pub(super) fn options(self, answer: &Value) -> serde_json::Result<Vec<ConfigOption>> {
+    /// Reads the answer to a change of a config option.
+    pub(super) fn options(self, answer: &Value) -> serde_json::Result<ConfigOptions> {
+        if !answer["configOptions"].is_array() {
+            return Err(de::Error::custom("an answer without config options"));
+        }
+        Ok(self.option_list(&answer["configOptions"]))
+    }
+
+    /// Reads a list of config options.
+    pub(super) fn option_list(self, list: &Value) -> ConfigOptions {
         match self {
-            Self::V1 => v1::options(answer),
-            Self::V2 => v2::options(answer),
+            Self::V1 => v1::options(list),
+            Self::V2 => v2::options(list),
+        }
+    }
+
+    /// The request that sets a model option.
+    pub(super) fn set_option(
+        self,
+        session_id: &NativeSessionId,
+        option_id: &str,
+        value: &ModelOptionValue,
+    ) -> Outgoing {
+        match self {
+            Self::V1 => v1::set_option(session_id, option_id, value),
+            Self::V2 => v2::set_option(session_id, option_id, value),
         }
     }
 
@@ -575,54 +601,145 @@ pub(super) fn known_items<T: DeserializeOwned>(list: &Value) -> Vec<T> {
     items.filter_map(|item| T::deserialize(item).ok()).collect()
 }
 
-/// Reads the config options of either version, as far as Stead has a setting for them.
-pub(super) fn config_options<T: Serialize>(
-    options: Vec<T>,
-) -> serde_json::Result<Vec<ConfigOption>> {
-    let mut known = Vec::new();
-    for option in options {
-        let option = serde_json::to_value(option)?;
-        let text = |field: &str| option[field].as_str().map(str::to_owned);
-        let setting = option["category"].as_str().and_then(Setting::of_category);
-        // Other types, such as a switch, take values of another kind.
-        if option["type"] == "select"
-            && let Some(setting) = setting
-            && let Some(id) = text("configId").or_else(|| text("id"))
-            && let Some(current) = text("currentValue")
-        {
-            let values = option["options"].as_array().into_iter().flatten();
-            // They can come in groups.
-            let values = values.flat_map(|value| match value["options"].as_array() {
-                Some(group) => group.iter().collect(),
-                None => vec![value],
-            });
-            let values = values.filter_map(|value| {
-                let id = value["value"].as_str()?.to_owned();
-                let name = value["name"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let description = value["description"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                Some(ConfigOptionValue {
-                    value: id,
-                    name,
-                    description,
-                })
-            });
-            known.push(ConfigOption {
-                id,
-                setting,
-                current,
-                values: values.collect(),
-            });
+/// All the config options of a session, as far as Stead can use them.
+#[derive(Debug, Default)]
+pub(super) struct ConfigOptions {
+    /// The ones for a setting of Stead's own.
+    pub(super) settings: Vec<ConfigOption>,
+    /// The ones that the model offers besides, in the agent's order.
+    pub(super) model_options: Vec<ReportedModelOption>,
+    /// The ones that stay hidden, as they were on the wire.
+    pub(super) hidden: Vec<Value>,
+}
+
+impl ConfigOptions {
+    pub(super) fn is_empty(&self) -> bool {
+        self.settings.is_empty() && self.model_options.is_empty() && self.hidden.is_empty()
+    }
+}
+
+/// Reads the config options of either version, whose type for one is `T`.
+pub(super) fn config_options<T: Serialize + DeserializeOwned>(list: &Value) -> ConfigOptions {
+    let mut known = ConfigOptions::default();
+    for item in list.as_array().into_iter().flatten() {
+        let option = T::deserialize(item).and_then(serde_json::to_value);
+        if !option.is_ok_and(|option| take_option(&option, &mut known)) {
+            known.hidden.push(item.clone());
         }
     }
-    Ok(known)
+    known
+}
+
+/// Adds one option to `known`, unless it has to stay hidden.
+fn take_option(option: &Value, known: &mut ConfigOptions) -> bool {
+    let text = |field: &str| option[field].as_str().map(str::to_owned);
+    let Some(id) = text("configId").or_else(|| text("id")) else {
+        return false;
+    };
+    let category = option["category"].as_str().unwrap_or_default();
+    if let Some(setting) = Setting::of_category(category) {
+        // Other types, such as a switch, take values of another kind.
+        let Some(current) = text("currentValue").filter(|_| option["type"] == "select") else {
+            return false;
+        };
+        known.settings.push(ConfigOption {
+            id,
+            setting,
+            current,
+            values: values(option),
+        });
+        return true;
+    }
+    match model_option(id, category, option) {
+        Some(reported) => {
+            let mut options = known.model_options.iter();
+            if !options.any(|it| it.option.id == reported.option.id) {
+                known.model_options.push(reported);
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// The values of a `select`, which can come in groups.
+fn values(option: &Value) -> Vec<ConfigOptionValue> {
+    let trimmed = |value: &Value| {
+        let text = value.as_str().map(str::trim);
+        text.filter(|text| !text.is_empty()).map(str::to_owned)
+    };
+    let values = option["options"].as_array().into_iter().flatten();
+    let values = values.flat_map(|value| match value["options"].as_array() {
+        Some(group) => group.iter().collect(),
+        None => vec![value],
+    });
+    let values = values.filter_map(|value| {
+        Some(ConfigOptionValue {
+            value: value["value"].as_str()?.to_owned(),
+            name: trimmed(&value["name"]),
+            description: trimmed(&value["description"]),
+        })
+    });
+    values.collect()
+}
+
+/// What the description of every speed ends with.
+const SPEED_COSTS: &str = "Faster speeds can cost more.";
+
+/// The model option that a config option is, if it is one: a `select` or a `boolean` of a category
+/// for the model.
+fn model_option(id: String, category: &str, option: &Value) -> Option<ReportedModelOption> {
+    // `effort` is a setting of its own, so nothing else can have that name.
+    let is_ours = matches!(category, SPEED_CATEGORY | "model_config") && id != "effort";
+    if !is_ours {
+        return None;
+    }
+    let (choices, value) = match option["type"].as_str()? {
+        "boolean" => {
+            let on = option["currentValue"].as_bool()?;
+            (Vec::new(), ModelOptionValue::Switch(on))
+        }
+        "select" => {
+            let choices = values(option).into_iter().map(|value| ModelOptionChoice {
+                name: value.name.unwrap_or_else(|| value.value.clone()),
+                value: value.value,
+            });
+            let choices: Vec<_> = choices.collect();
+            // Without choices it would pass for a switch.
+            if choices.is_empty() {
+                return None;
+            }
+            let current = option["currentValue"].as_str()?.to_owned();
+            (choices, ModelOptionValue::Choice(current))
+        }
+        _ => return None,
+    };
+    let mut description = option["description"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if category == SPEED_CATEGORY && !description.ends_with(SPEED_COSTS) {
+        if !description.is_empty() {
+            if !description.ends_with(['.', '!', '?']) {
+                description.push('.');
+            }
+            description.push(' ');
+        }
+        description.push_str(SPEED_COSTS);
+    }
+    let name = option["name"].as_str().unwrap_or(&id).to_owned();
+    Some(ReportedModelOption {
+        option: ModelOption {
+            id,
+            name,
+            description,
+            category: Some(category.to_owned()),
+            choices,
+        },
+        value,
+        held_back: None,
+    })
 }
 
 /// Reads the commands of either version.

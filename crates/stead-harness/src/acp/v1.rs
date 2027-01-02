@@ -12,7 +12,7 @@ use super::modes::{ConfigChange, Setting};
 use super::usage::TokenUsage;
 use super::v2;
 use super::wire::{
-    self, Agent, Change, ConfigOption, ConfigOptionValue, OpenInstructions, Opened, Outgoing,
+    self, Agent, Change, ConfigOptionValue, ConfigOptions, OpenInstructions, Opened, Outgoing,
     Permission, PromptAnswer, PromptContent, Reopen, SessionUpdate, Setup, Subject, ToolCallKind,
     ToolCallPatch, ToolCallProgress, Update,
 };
@@ -20,25 +20,32 @@ use crate::blocks::BlockKind;
 use crate::command::ContentBlock;
 use crate::event::{NativeSessionId, ToolCallId, TurnOutcome};
 use crate::launch::McpServerSpec;
+use crate::model_option::ModelOptionValue;
 
 const METHODS: acp::AgentMethodNames = acp::AGENT_METHOD_NAMES;
 
-pub(super) fn initialize(request_compaction: bool) -> Outgoing {
+/// `is_generic` leaves out what only a generic agent is asked for: agy has neither compaction
+/// updates nor switches among its config options.
+pub(super) fn initialize(is_generic: bool) -> Outgoing {
     let info = acp::Implementation::new("stead", env!("CARGO_PKG_VERSION")).title("Stead");
     // The default capabilities have neither `fs` nor `terminal`, so that agents use their own
     // tools. Cursors are of no use here: a rewind needs v2, and a fork at one needs message ids
     // that stay the same. Generic ACP v1 advertises `session.compaction` so prompt-borne
     // instructions can be re-sent after a compaction; agy uses `_meta` natively and does not
-    // implement ACP compaction updates.
+    // implement ACP compaction updates. An agent offers a switch as a `boolean` option only to a
+    // client that says it takes them.
     let forms = acp::ElicitationFormCapabilities::new();
     let mut capabilities = acp::ClientCapabilities::new()
         .elicitation(acp::ElicitationCapabilities::new().form(forms))
         .plan(acp::PlanCapabilities::new())
         .subagents(acp::SubagentCapabilities::new());
-    if request_compaction {
-        capabilities = capabilities.session(
-            acp::ClientSessionCapabilities::new().compaction(acp::CompactionCapabilities::new()),
-        );
+    if is_generic {
+        let booleans = acp::SessionConfigOptionsCapabilities::new()
+            .boolean(acp::BooleanConfigOptionCapabilities::new());
+        let session = acp::ClientSessionCapabilities::new()
+            .compaction(acp::CompactionCapabilities::new())
+            .config_options(booleans);
+        capabilities = capabilities.session(session);
     }
     let request = acp::InitializeRequest::new(ProtocolVersion::V1)
         .client_info(info)
@@ -235,9 +242,7 @@ pub(super) fn opened(answer: &Value) -> serde_json::Result<Opened> {
     });
     Ok(Opened {
         session_id: answer.session_id.map(|id| id.to_string()),
-        options: wire::config_options(wire::known_items::<acp::SessionConfigOption>(
-            &answer.config_options,
-        ))?,
+        options: options(&answer.config_options),
         modes,
         models,
         commands: Vec::new(),
@@ -268,9 +273,27 @@ pub(super) fn configure(session_id: &NativeSessionId, change: &ConfigChange) -> 
     }
 }
 
-pub(super) fn options(answer: &Value) -> serde_json::Result<Vec<ConfigOption>> {
-    let answer = acp::SetSessionConfigOptionResponse::deserialize(answer)?;
-    wire::config_options(answer.config_options)
+pub(super) fn options(list: &Value) -> ConfigOptions {
+    wire::config_options::<acp::SessionConfigOption>(list)
+}
+
+pub(super) fn set_option(
+    session_id: &NativeSessionId,
+    option_id: &str,
+    value: &ModelOptionValue,
+) -> Outgoing {
+    let value = match value {
+        ModelOptionValue::Switch(on) => acp::SessionConfigOptionValue::boolean(*on),
+        ModelOptionValue::Choice(value) => acp::SessionConfigOptionValue::value_id(value.clone()),
+    };
+    Outgoing::new(
+        METHODS.session_set_config_option,
+        acp::SetSessionConfigOptionRequest::new(
+            session_id.to_string(),
+            option_id.to_owned(),
+            value,
+        ),
+    )
 }
 
 pub(super) fn permission(params: &Value) -> serde_json::Result<Permission> {
@@ -356,8 +379,8 @@ pub(super) fn session_update(params: &Value) -> serde_json::Result<SessionUpdate
         acp::SessionUpdate::CurrentModeUpdate(mode) => {
             Update::Mode(mode.current_mode_id.to_string())
         }
-        acp::SessionUpdate::ConfigOptionUpdate(options) => {
-            Update::Options(wire::config_options(options.config_options)?)
+        acp::SessionUpdate::ConfigOptionUpdate(_) => {
+            Update::Options(options(&params["update"]["configOptions"]))
         }
         acp::SessionUpdate::SessionInfoUpdate(info) => match info.title {
             MaybeUndefined::Undefined => Update::Ignored,
