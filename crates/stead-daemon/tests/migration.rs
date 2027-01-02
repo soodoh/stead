@@ -188,8 +188,7 @@ impl Running<'_> {
 
     /// The Environment index's record of a Thread, once it has one like that.
     #[track_caller]
-    fn record(&self, thread: &Thread, wanted: impl Fn(&Value) -> bool) -> Value {
-        let what = "the Thread's record";
+    fn record(&self, thread: &Thread, what: &str, wanted: impl Fn(&Value) -> bool) -> Value {
         index::wait_for_thread_record(&self.client, self.index, &thread.id, what, |record| {
             wanted(record).then(|| record.clone())
         })
@@ -526,7 +525,9 @@ fn a_session_becomes_a_thread_once_and_a_later_run_only_adds_what_is_new() {
     assert_eq!(outline(&items), ["user: Fix the login", "agent: Fixed."]);
     assert!(items.iter().all(|item| item.origin == Origin::Migrated));
     // None of it is news, and it is as old as it is.
-    let record = steady.record(&thread, |record| record["head_seq"] != 0);
+    let record = steady.record(&thread, "a record of its log", |record| {
+        record["head_seq"] != 0
+    });
     assert_eq!(record["read_seq"], record["head_seq"]);
     assert_eq!(record["updated_at"], at(1));
     assert_eq!(record["state"], json!("idle"));
@@ -971,7 +972,9 @@ fn a_t3_thread_is_one_thread_with_what_t3_knew_about_it() {
     let project = steady.project_of(&thread);
     assert_eq!(project.title.as_deref(), Some("Acme Web"));
     assert_eq!(project.path, repo.to_str().unwrap());
-    steady.record(&thread, |record| record["pinned"] == json!(true));
+    steady.record(&thread, "a pinned record", |record| {
+        record["pinned"] == json!(true)
+    });
     let items = steady.items(&thread);
     assert_eq!(
         outline(&items),
@@ -1017,7 +1020,9 @@ fn a_t3_thread_is_one_thread_with_what_t3_knew_about_it() {
     assert!(report.records_appended > 0);
     let thread = steady.only_thread();
     assert_eq!(thread.title.as_deref(), Some("Mine"));
-    let record = steady.record(&thread, |record| record["pinned"] == json!(false));
+    let record = steady.record(&thread, "an unpinned record", |record| {
+        record["pinned"] == json!(false)
+    });
     assert_eq!(record["archived"], json!(false));
     assert_eq!(
         steady.outline(&thread)[3..],
@@ -1096,7 +1101,7 @@ fn a_thread_that_t3_was_done_with_comes_in_archived() {
     steady.migrate();
     for (_, title, _, archived) in threads {
         let thread = steady.titled(title);
-        let record = steady.record(&thread, |_| true);
+        let record = steady.record(&thread, "its record", |_| true);
         assert_eq!(record["archived"], json!(archived), "{title}");
         // There is no trace of the Run.
         assert_eq!(thread.parent, None);
@@ -1419,7 +1424,7 @@ fn a_session_that_is_being_written_waits_for_a_later_run() {
             "agent: Later."
         ]
     );
-    let record = steady.record(&thread, |_| true);
+    let record = steady.record(&thread, "its record", |_| true);
     assert_eq!(record["state"], json!("idle"));
 }
 
@@ -1608,7 +1613,10 @@ fn a_migrated_thread_owns_only_the_pull_request_of_its_own_worktree() {
         (owned("Closed", 1) == [(3, true)]).then_some(())
     });
     let closed = steady.titled("Closed");
-    assert_eq!(steady.record(&closed, |_| true)["archived"], json!(false));
+    assert_eq!(
+        steady.record(&closed, "its record", |_| true)["archived"],
+        json!(false)
+    );
 }
 
 #[test]
