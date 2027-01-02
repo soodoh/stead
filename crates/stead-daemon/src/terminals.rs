@@ -846,7 +846,8 @@ fn retry_due_removals(
                         "removed exited Terminal on retry"
                     );
                     // Removing a persisted Terminal sends `TerminalDeleted`, whose cleanup ends
-                    // its holder. An ephemeral one has only an index record, so it sends none.
+                    // its holder. This removal of an ephemeral one drops only its index record,
+                    // and sends none.
                     if entry.item.record.ephemeral && !inner.stopping.load(Ordering::Relaxed) {
                         spawn_cleanup(inner, cleanups, move |inner| {
                             clean_up_deleted(inner, &terminal_id);

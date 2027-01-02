@@ -29,7 +29,7 @@ use stead_daemon::database::terminals::{self as db_terminals, StoredTerminal, Te
 use stead_daemon::database::{Database, MIGRATIONS, environment_index};
 use stead_daemon::serve::{Options, RunningSteady};
 use stead_daemon::session::SteadyRequests;
-use stead_daemon::terminals::{EPHEMERAL_IDLE_TIMEOUT, SpawnTerminal};
+use stead_daemon::terminals::{EPHEMERAL_IDLE_TIMEOUT, OnEnded, SpawnTerminal};
 use stead_holder::client::{HolderClient, HolderSpawnRequest, SpawnSpec};
 use stead_holder::paths::{HolderId, HolderPaths};
 use stead_holder::protocol::{
@@ -4346,6 +4346,31 @@ fn replace_with_stand_in(holder: &Holder, answers: Vec<HolderMessage>) -> Arc<At
     stand_in_for_holder(&holder.paths.socket, answers)
 }
 
+/// An ephemeral sign-in Terminal in `cwd`, whose program exits once `marker` is created.
+fn sign_in_exiting_once_created(
+    cwd: &Path,
+    marker: &Path,
+    on_ended: Option<OnEnded>,
+) -> SpawnTerminal {
+    SpawnTerminal {
+        project_id: None,
+        thread_id: None,
+        cwd: cwd.to_owned(),
+        kind: TerminalKind::SignIn,
+        command: TerminalCommand::Exec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".to_owned(), exit_once_created(marker)],
+            env_remove: Vec::new(),
+            env: BTreeMap::new(),
+        },
+        ephemeral: true,
+        on_exit: TerminalOnExit::Close,
+        size: None,
+        placement: None,
+        on_ended,
+    }
+}
+
 /// As [`open_with_failed_removal`] does, with an ephemeral Terminal, which has only an index record.
 fn open_ephemeral_with_failed_removal(log_mark: u64) -> FailedRemoval {
     let home = Home::new();
@@ -4354,23 +4379,7 @@ fn open_ephemeral_with_failed_removal(log_mark: u64) -> FailedRemoval {
     let terminal = at
         .steady
         .terminals()
-        .spawn(SpawnTerminal {
-            project_id: None,
-            thread_id: None,
-            cwd: at.repo.clone(),
-            kind: TerminalKind::SignIn,
-            command: TerminalCommand::Exec {
-                program: PathBuf::from("/bin/sh"),
-                args: vec!["-c".to_owned(), exit_once_created(&marker)],
-                env_remove: Vec::new(),
-                env: BTreeMap::new(),
-            },
-            ephemeral: true,
-            on_exit: TerminalOnExit::Close,
-            size: None,
-            placement: None,
-            on_ended: None,
-        })
+        .spawn(sign_in_exiting_once_created(&at.repo, &marker, None))
         .unwrap()
         .id;
     let holder = registered(&home, &terminal).pop().unwrap();
@@ -4380,8 +4389,8 @@ fn open_ephemeral_with_failed_removal(log_mark: u64) -> FailedRemoval {
     (home, at, terminal, holder)
 }
 
-/// Removing a persisted Terminal sends the supervisor an event, and removing an ephemeral one
-/// doesn't.
+/// The supervisor's retry of a removal sends it an event for a persisted Terminal, and none for an
+/// ephemeral one.
 const OPEN_EACH_WITH_FAILED_REMOVAL: [fn(u64) -> FailedRemoval; 2] =
     [open_with_failed_removal, open_ephemeral_with_failed_removal];
 
@@ -4436,25 +4445,13 @@ fn an_ephemeral_sign_in_terminal_retries_removal_and_fires_on_ended_once() {
     let signin = at
         .steady
         .terminals()
-        .spawn(SpawnTerminal {
-            project_id: None,
-            thread_id: None,
-            cwd: at.repo.clone(),
-            kind: TerminalKind::SignIn,
-            command: TerminalCommand::Exec {
-                program: PathBuf::from("/bin/sh"),
-                args: vec!["-c".to_owned(), exit_once_created(&marker)],
-                env_remove: Vec::new(),
-                env: BTreeMap::new(),
-            },
-            ephemeral: true,
-            on_exit: TerminalOnExit::Close,
-            size: None,
-            placement: None,
-            on_ended: Some(Box::new(move |reason| {
+        .spawn(sign_in_exiting_once_created(
+            &at.repo,
+            &marker,
+            Some(Box::new(move |reason| {
                 let _ = ended_tx.send(reason);
             })),
-        })
+        ))
         .unwrap();
     wait_for_index_record(&at.client, at.index, &signin.id, "sign_in running", |r| {
         r.kind == TerminalKind::SignIn && r.ephemeral
